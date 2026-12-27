@@ -575,6 +575,7 @@ EOF
         echo "$*" >> "$UPGRADE_LOG"
         [ "${3:-}" != pd-hy2-hop ]
     }
+    if [ "${2:-}" = real_verify ]; then return 0; fi
     verify_running_protocol() {
         echo "verify $*" >> "$UPGRADE_LOG"
         [ "${FAIL_VERIFY:-0}" = 0 ]
@@ -603,7 +604,7 @@ test_update_checks_read_only_and_partial_failure() {
     local output rc=0
     cp "$STATE_FILE" "$UPGRADE_ROOT/original"
     output=$(check_updates)
-    grep -Fq 'PD 管理脚本  v4.2.2 → v4.10.0' <<< "$output"
+    grep -Fq "PD 管理脚本  v$VERSION → v4.10.0" <<< "$output"
     grep -Fq 'v6.0.0b1 → v6.0.0rc2  RC' <<< "$output"
     grep -Fq 'AnyTLS (anytls-go)' <<< "$output"
     [ "$(grep -c '可更新' <<< "$output")" = 6 ]
@@ -678,6 +679,8 @@ MOCK
     output=$("$script" --help)
     grep -Fq -- '--check-update' <<< "$output"
     grep -Fq 'shadowtls' <<< "$output"
+    grep -Fq 'unshaped（保留加密）' <<< "$output"
+    grep -Fq '[11] 迁移' <<< "$output"
     output=$("$script" --check-update)
     grep -Fq 'sudo pd --update' <<< "$output"
     [ "$(grep -c '未安装' <<< "$output")" = 5 ]
@@ -787,6 +790,174 @@ test_shadowtls_preflight_and_reconfigure() {
     rand_pass() { echo fixture; }
     snell_shadowtls_configure 443 53000 >/dev/null
     if grep -q unexpected "$UPGRADE_LOG"; then return 1; fi
+}
+
+setup_snell_mode_fixture() {
+    setup_upgrade_fixture "mode-$1" real_verify
+    SNELL_CONF="$(pdir snell)/snell.conf"
+    SHADOW_UNIT="$SYSTEMD_DIR/shadowtls-snell.service"
+    PD_LISTEN_FAMILY=dual
+    PD_OPT_SNELL_MAJOR=6
+    PD_OPT_SNELL_MODE=shadowtls
+    PD_OPT_SNELL_V6_MODE=default
+    PD_SNELL_PORT=443
+    has_ipv6() { return 0; }
+    bindv6only_value() { echo 0; }
+    prepare_listen_family
+    verify_port() { echo "verify $1 $2" >> "$UPGRADE_LOG"; }
+    service_port_family_probe() {
+        if [ "${FAIL_IPV6:-0}" = 1 ] && [ "$4" = ipv6 ] && [ "$(snell_current_mode)" = unshaped ]; then
+            echo 0
+        else
+            echo 1
+        fi
+    }
+    select_output_hosts() { OUTPUT_HOST4=203.0.113.10; OUTPUT_HOST6=2001:db8::42; }
+    output_header() { :; }; output_footer() { :; }
+    snell_shadowtls_configure() {
+        write_shadowtls_unit "$1" "$2" example.com:443 fixture --v3 "$(pbin shadowtls)"
+    }
+    snell_configure 53000 fixture 127.0.0.1 unsafe-raw
+    snell_shadowtls_configure 443 53000
+    state_set_fields snell port=443 shadowtls_backend_port=53000 snell_mode=unsafe-raw \
+        snell_mode_before_shadowtls=default listen_family=dual
+}
+
+test_snell_new_install_modes() {
+    setup_snell_mode_fixture install
+    require_public_endpoint() { :; }; install_deps() { :; }; install_qrencode() { :; }
+    port_in_use() { return 1; }; state_port_range_conflict() { return 1; }
+    rand_pass() { echo fixture; }; snell_get_version() { echo "v$1.0.0"; }
+    snell_download() { :; }; write_systemd() { :; }; register_and_start() { :; }; firewall_add() { :; }
+    local output
+    for PD_OPT_SNELL_MAJOR in 6 5 4; do
+        : > "$STATE_FILE"
+        rm -f "$SHADOW_UNIT"
+        install_protocol_impl snell > "$UPGRADE_ROOT/result"
+        output=$(cat "$UPGRADE_ROOT/result")
+        if [ "$PD_OPT_SNELL_MAJOR" = 6 ]; then
+            [ "$(snell_current_mode)" = unshaped ]
+            [ "$(state_get snell snell_mode)" = unshaped ]
+            [ "$(state_get snell snell_mode_before_shadowtls)" = default ]
+            [ "$(grep -c 'version=6, mode=unshaped,.*shadow-tls-version=3' <<< "$output")" = 2 ]
+        else
+            [ -z "$(snell_current_mode)" ]
+            if grep -q 'mode=' <<< "$output"; then return 1; fi
+        fi
+    done
+    PD_OPT_SNELL_MAJOR=6; PD_OPT_SNELL_MODE=standard
+    rm -f "$SHADOW_UNIT"
+    for PD_OPT_SNELL_V6_MODE in default unshaped; do
+        : > "$STATE_FILE"
+        install_protocol_impl snell >/dev/null
+        [ "$(snell_current_mode)" = "$PD_OPT_SNELL_V6_MODE" ]
+    done
+}
+
+test_snell_enable_and_repair_modes() {
+    setup_snell_mode_fixture enable
+    snell_allocate_backend_port() { echo 53000; }
+    local original
+    for original in default unshaped; do
+        rm -f "$SHADOW_UNIT"
+        snell_configure 443 fixture auto "$original"
+        snell_enable_shadowtls >/dev/null
+        [ "$(snell_current_mode)" = unshaped ]
+        [ "$(state_get snell snell_mode_before_shadowtls)" = "$original" ]
+        [ "$(conf_value psk "$SNELL_CONF")" = fixture ]
+        [ "$(conf_value listen "$SNELL_CONF")" = 127.0.0.1:53000 ]
+    done
+    for original in unshaped unsafe-raw default; do
+        snell_configure 53000 fixture 127.0.0.1 "$original"
+        repair_snell_ipv6 >/dev/null
+        [ "$(snell_current_mode)" = "$original" ]
+    done
+}
+
+test_snell_restore_direct_mode() {
+    local original
+    for original in default unshaped; do
+        setup_snell_mode_fixture "restore-$original"
+        [ "$(pdir shadowtls)" = "$TEST_ROOT/upgrade-mode-restore-$original/shadowtls" ]
+        printf 'PD-proxy owned resource\n' > "$(pdir shadowtls)/.pd-proxy-owned"
+        state_set snell snell_mode_before_shadowtls "$original"
+        snell_migrate_shadowtls_mode >/dev/null
+        snell_disable_shadowtls >/dev/null
+        [ ! -e "$SHADOW_UNIT" ]
+        [ "$(snell_current_mode)" = "$original" ]
+        [ "$(state_get snell snell_mode)" = "$original" ]
+        [ "$(state_get snell shadowtls_enabled)" = 0 ]
+        [ "$(conf_value psk "$SNELL_CONF")" = fixture ]
+        [ "$(conf_value listen "$SNELL_CONF")" = '[::]:443' ]
+    done
+}
+
+test_snell_legacy_migration() {
+    setup_snell_mode_fixture migrate
+    printf '# preserved\n' >> "$SNELL_CONF"
+    cp "$SHADOW_UNIT" "$UPGRADE_ROOT/original-unit"
+    sed 's/^mode = unsafe-raw$/mode = unshaped/' "$SNELL_CONF" > "$UPGRADE_ROOT/expected"
+    install_protocol snell >/dev/null
+    [ "$(snell_current_mode)" = unsafe-raw ]
+    local output
+    output=$(show_config_only snell)
+    [ "$(grep -c 'mode=unsafe-raw' <<< "$output")" = 2 ]
+    snell_migrate_shadowtls_mode >/dev/null
+    cmp -s "$SNELL_CONF" "$UPGRADE_ROOT/expected"
+    cmp -s "$SHADOW_UNIT" "$UPGRADE_ROOT/original-unit"
+    [ "$(state_get snell snell_mode)" = unshaped ]
+    [ "$(state_get snell snell_mode_before_shadowtls)" = default ]
+    [ "$(state_get snell version)" = v6.0.0b1 ]
+    output=$(show_config_only snell)
+    [ "$(grep -c 'mode=unshaped' <<< "$output")" = 2 ]
+    if snell_migrate_shadowtls_mode >/dev/null 2>&1; then return 1; fi
+    [ "$(grep -Ec '^(start|stop|restart) ' "$UPGRADE_LOG")" = 1 ]
+    grep -Fxq 'restart snell shadowtls-snell' "$UPGRADE_LOG"
+}
+
+test_snell_migration_rollback() {
+    setup_snell_mode_fixture rollback
+    cp "$STATE_FILE" "$UPGRADE_ROOT/original-state"
+    cp "$SNELL_CONF" "$UPGRADE_ROOT/original-conf"
+    FAIL_IPV6=1
+    if snell_migrate_shadowtls_mode > "$UPGRADE_ROOT/result" 2>&1; then return 1; fi
+    grep -q '已恢复事务前状态' "$UPGRADE_ROOT/result"
+    grep -Fxq 'restart snell shadowtls-snell' "$UPGRADE_LOG"
+    cmp -s "$STATE_FILE" "$UPGRADE_ROOT/original-state"
+    cmp -s "$SNELL_CONF" "$UPGRADE_ROOT/original-conf"
+    grep -Fxq 'start shadowtls-snell' "$UPGRADE_LOG"
+    grep -Fxq 'start snell' "$UPGRADE_LOG"
+}
+
+test_snell_migration_guards() {
+    setup_snell_mode_fixture guards
+    state_set snell snell_major 5
+    if snell_migrate_shadowtls_mode >/dev/null 2>&1; then return 1; fi
+    state_set_fields snell snell_major=6 shadowtls_backend_port=53001
+    if snell_migrate_shadowtls_mode >/dev/null 2>&1; then return 1; fi
+    state_set snell shadowtls_backend_port 53000
+    echo 'mode = default' >> "$SNELL_CONF"
+    if snell_migrate_shadowtls_mode >/dev/null 2>&1; then return 1; fi
+    [ "$(snell_current_mode)" = unsafe-raw ]
+    if grep -Eq '^(start|stop|restart) ' "$UPGRADE_LOG"; then return 1; fi
+}
+
+test_snell_migration_menu() {
+    setup_snell_mode_fixture menu
+    run_write_locked() { echo "$1" >> "$UPGRADE_LOG"; }
+    menu_pause() { :; }
+    doctor_add() { echo "$1 $2"; }
+    local output
+    output=$(doctor_protocol_extra snell)
+    grep -Fxq 'snell.mode warn' <<< "$output"
+    ( menu_snell_manage ) <<< $'11\n\nQ' > "$UPGRADE_ROOT/result"
+    grep -q '已取消' "$UPGRADE_ROOT/result"
+    [ ! -s "$UPGRADE_LOG" ]
+    ( menu_snell_manage ) <<< $'11\nyes\nQ' >/dev/null
+    [ "$(cat "$UPGRADE_LOG")" = snell_migrate_shadowtls_mode ]
+    snell_configure 53000 fixture 127.0.0.1 unshaped
+    ( menu_snell_manage ) <<< Q > "$UPGRADE_ROOT/result"
+    if grep -Fq '[11]' "$UPGRADE_ROOT/result"; then return 1; fi
 }
 
 test_repeat_install_preserves_mode() {
@@ -2145,6 +2316,7 @@ test_home_displays_independent_service_states() {
     pkey() { echo "$1"; }; pname() { echo "$1"; }; psvc() { echo "$1"; }
     state_installed() { [ "$1" != anytls ]; }
     state_get() { case "$2" in port) echo 443 ;; version) echo v6.0.0 ;; esac; }
+    snell_current_mode() { echo unshaped; }
     systemctl() {
         case "$2" in snell) echo active ;; shadowtls-snell) echo failed ;; *) echo inactive ;; esac
     }
@@ -2152,6 +2324,7 @@ test_home_displays_independent_service_states() {
     : > "$SYSTEMD_DIR/shadowtls-snell.service"
     output=$(show_status)
     grep -q 'snell  运行中' <<< "$output"
+    grep -Fq '模式 unshaped（加密、无流量整形）' <<< "$output"
     grep -q 'ShadowTLS: 异常' <<< "$output"
     grep -q 'hy2  已停止' <<< "$output"
     grep -q 'anytls  未安装' <<< "$output"
@@ -2239,6 +2412,13 @@ test_forward_return_keeps_main_menu_alive() {
 
 run_test "returning from forwarding keeps the main menu available" test_forward_return_keeps_main_menu_alive
 run_test "ShadowTLS custom SNI input and retained v2 defaults work" test_shadowtls_custom_sni_and_preserved_defaults
+run_test "Snell installs encrypted v6 modes and leaves v4/v5 unchanged" test_snell_new_install_modes
+run_test "ShadowTLS enable saves the direct mode and IPv6 repair preserves the live mode" test_snell_enable_and_repair_modes
+run_test "disabling ShadowTLS after migration restores the original encrypted direct mode" test_snell_restore_direct_mode
+run_test "legacy migration preserves Snell settings and updates both Surge addresses" test_snell_legacy_migration
+run_test "legacy migration rolls back when IPv6 verification fails" test_snell_migration_rollback
+run_test "migration refuses other majors, mismatched backends and ambiguous configs" test_snell_migration_guards
+run_test "legacy mode warns in doctor and the migration menu requires explicit confirmation" test_snell_migration_menu
 run_test "AnyTLS stable output keeps the confirmed address and independent TLS SNI" test_anytls_domain_cannot_replace_verified_numeric_host
 run_test "installation wizard cancellation/EOF never starts a write" test_install_wizard_cancel_never_starts_write
 run_test "forward wizard retries only invalid fields and retains earlier input" test_forward_wizard_preserves_prior_fields

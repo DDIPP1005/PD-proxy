@@ -3,7 +3,7 @@
 > 一个 `pd` 命令，部署和管理 Snell、Hysteria2、VLESS Reality、AnyTLS 与独立 IPv4 端口转发。
 
 <p>
-  <kbd>v4.2.2</kbd>
+  <kbd>v4.2.3</kbd>
   <kbd>Debian / Ubuntu</kbd>
   <kbd>amd64 / arm64</kbd>
   <kbd>Surge / Shadowrocket</kbd>
@@ -86,7 +86,7 @@ sudo env PD_SNELL_MAJOR=6 PD_SNELL_V6_MODE=unshaped \
 
 未设置 `PD_SNELL_MAJOR` 时默认安装 v5。脚本优先从 Snell 官方英文发布说明中的真实下载资产解析所选大版本最新版；无法读取时再探测下载源，最后才使用上次成功缓存。要求官方最新版检测失败时直接停止，可设置 `PD_STRICT_LATEST=1`；需要固定具体版本时使用 `PD_SNELL_VERSION=vX.Y.Z`。
 
-本版改动与升级注意事项见 [v4.2.2 发布说明](RELEASE_NOTES.md)。
+本版改动与升级注意事项见 [v4.2.3 发布说明](RELEASE_NOTES.md)。
 
 ## 交互界面
 
@@ -158,7 +158,15 @@ sudo env PD_SNELL_MODE=shadowtls \
 
 已经安装 Snell 后，可运行 `sudo pd`，依次进入“协议管理 → Snell → Snell 深入管理”启用、修改或关闭 ShadowTLS。切换时保留 Snell 版本、PSK 和二进制；验证失败会回滚原模式。
 
-Snell v6 的 Surge 配置会按服务端模式输出 `mode=unshaped` 或 `mode=unsafe-raw`；启用 ShadowTLS 时自动使用 `unsafe-raw`，关闭后恢复切换前模式。
+Snell v6 直连默认使用 `default`（加密和流量整形）。从 v4.2.3 开始，新装或新启用 ShadowTLS 时使用 `unshaped`，保留 Snell 加密，关闭流量整形。关闭 ShadowTLS 后恢复原直连模式。每次切换后，请按 `sudo pd --config snell` 的输出同步 Surge，避免公开包含凭据的配置。
+
+#### 已使用 unsafe-raw 的节点
+
+旧版 `unsafe-raw` 关闭了 Snell 加密，ShadowTLS 的流量伪装不能替代数据加密。`sudo pd --update` 只更新管理脚本。重复安装、升级服务端或修改 ShadowTLS 参数也不会自动迁移旧模式。
+
+1. 用 `sudo pd --status` 查看模式。若显示 `unsafe-raw` 且已启用 ShadowTLS，请准备好独立于该节点的管理连接，并安排可中断的维护时间。
+2. 运行 `sudo pd`，进入“协议管理 → Snell → [11] 启用 Snell 加密”。输入 `yes` 后会重启 Snell 与 ShadowTLS。启动或监听检查失败时，脚本会尝试自动回滚。请先确认回滚结果，再决定是否调整客户端。
+3. 服务端切换成功后，将所有客户端的 Snell v6 模式改为 `unshaped`，保留原 ShadowTLS 设置。用真实客户端发起代理请求，双栈节点分别验证 IPv4 和 IPv6。脚本的监听检查无法发现客户端配置错误，客户端连接失败不会触发自动回滚。
 
 ### Hysteria2 端口跳跃
 
@@ -240,7 +248,7 @@ sudo pd
 
 ## 旧版无中断更新
 
-已安装 v4.2.1 的节点可以在 v4.2.2 合入默认更新源后执行 `sudo pd --update`，然后通过 `pd --version` 确认管理脚本版本，再运行 `sudo pd --check-update`。旧版的转发和端口跳跃执行脚本需按各自的维护步骤迁移。
+使用默认更新源的旧版节点可以执行 `sudo pd --update`，然后通过 `pd --version` 确认管理脚本版本，再运行 `sudo pd --check-update`。旧版的转发和端口跳跃执行脚本需按各自的维护步骤迁移。
 
 v3.7.x / v3.8.x / v3.9.x 已安装节点不需要重装协议。只替换管理脚本即可：
 
@@ -293,7 +301,7 @@ sudo pd --bbrv3
 | `PD_SNELL_MODE=shadowtls` | 安装 Snell 时同时启用 ShadowTLS |
 | `PD_SNELL_TLS_VERSION=v2/v3` | ShadowTLS 版本 |
 | `PD_SNELL_TLS_SNI=host` | ShadowTLS 握手 SNI |
-| `PD_SNELL_V6_MODE=default/unshaped` | Snell v6 服务端模式 |
+| `PD_SNELL_V6_MODE=default/unshaped` | Snell v6 直连模式，默认 `default`。首次同时安装 ShadowTLS 时，此值用于关闭 ShadowTLS 后恢复直连 |
 | `PD_SNELL_VERSION=vX.Y.Z` | 固定所选大版本的具体 Snell 版本 |
 | `PD_SNELL_MANUAL_TIMEOUT=6` | 官方发布说明读取超时秒数 |
 | `PD_SNELL_PROBE_PARALLEL=12` | 下载源版本探测并发数 |

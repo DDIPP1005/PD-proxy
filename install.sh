@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-# PD-proxy — 多协议代理一键部署脚本 v4.2.2
+# PD-proxy — 多协议代理一键部署脚本 v4.2.3
 # 协议: Snell v4/v5/v6（ShadowTLS 可选）| Hysteria2 | VLESS Reality | AnyTLS
 # 仓库: https://github.com/DDIPP1005/PD-proxy
 # ============================================================
@@ -13,7 +13,7 @@ umask 077
 # bash 4.0+ 必需（关联数组）
 [ "${BASH_VERSINFO[0]:-0}" -ge 4 ] || { echo "需要 Bash 4.0+（Debian/Ubuntu 默认满足；macOS /bin/bash 3.2 不支持），当前: ${BASH_VERSION:-unknown}" >&2; exit 1; }
 
-VERSION="4.2.2"
+VERSION="4.2.3"
 DEFAULT_SCRIPT_URL="https://raw.githubusercontent.com/DDIPP1005/PD-proxy/main/install.sh"
 SCRIPT_URL="${PD_SCRIPT_URL:-$DEFAULT_SCRIPT_URL}"
 _PD_SCRIPT_SOURCE="${BASH_SOURCE[0]}"
@@ -57,10 +57,12 @@ PD-proxy v${VERSION} — 多协议代理一键部署
 升级组件: snell | shadowtls | hy2 | vless | anytls
 Snell 仅在当前大版本内升级，v6 允许 Beta/RC。服务端升级可能中断连接。
 重复安装默认保留现有配置和版本。切换 ShadowTLS 请用 Snell 管理菜单。
+Snell v6 新启用 ShadowTLS 时使用 unshaped（保留加密）。旧 unsafe-raw 节点可在
+Snell 深入管理中选择 [11] 迁移，成功后需同步修改客户端模式。
 
 增强选项(环境变量):
   PD_SNELL_MAJOR=4|5|6  PD_SNELL_MODE=shadowtls  PD_SNELL_TLS_VERSION=v3
-  PD_SNELL_V6_MODE=default|unshaped  PD_HY2_HOP=5  PD_HY2_HOP_RANGE=30000-30100
+  PD_SNELL_V6_MODE=default|unshaped（直连模式）  PD_HY2_HOP=5  PD_HY2_HOP_RANGE=30000-30100
   PD_SNELL_PORT=12345  PD_HY2_PORT=23456  PD_VLESS_PORT=34567  PD_ANYTLS_PORT=45678
   PD_VLESS_DEST=...:443
   PD_SNELL_MANUAL_TIMEOUT=6  PD_SNELL_PROBE_PARALLEL=12  PD_SNELL_VERSION=v6.0.0rc
@@ -349,6 +351,7 @@ write_lock_release() {
 
 write_worker_operation_allowed() {
     case "$1" in
+        snell_migrate_shadowtls_mode) return 0 ;;
         self_install|install_protocol|uninstall_protocol|upgrade_protocol|restart_service|stop_service|start_service|run_export|enable_bbr|enable_bbrv3_kernel|remove_all|snell_enable_shadowtls|snell_disable_shadowtls|snell_reconfigure_shadowtls|forward_add_rule|forward_update_rule|forward_set_rule_enabled|forward_delete_rule|forward_repair_rules|forward_remove_all)
             return 0 ;;
         *) [ "${_PD_WRITE_TEST_MODE:-${PD_TEST_MODE:-0}}" = 1 ] ;;
@@ -2633,7 +2636,6 @@ repair_snell_ipv6() {
         server_arg=$(unit_arg_value "--server" "$svc_file" || echo "")
         grep -q -- '--v3' "$svc_file" 2>/dev/null || v3_arg=""
         [ -n "$tls_pass" ] && [ -n "$tls_sni" ] && [ -n "$server_arg" ] || return 0
-        [ "$major" != 6 ] || mode=unsafe-raw
         snell_configure "${server_arg##*:}" "$psk" "127.0.0.1" "$mode" || return 1
         write_shadowtls_unit "$port" "${server_arg##*:}" "$tls_sni" "$tls_pass" "$v3_arg" "$bin" || return 1
         systemctl daemon-reload || return 1
@@ -2835,8 +2837,8 @@ snell_enable_shadowtls_impl() {
     inner=$(snell_allocate_backend_port) || return 1
     current_mode=$(snell_current_mode)
     if [ "$major" = 6 ]; then
-        case "$current_mode" in default|unshaped) restore_mode="$current_mode" ;; *) restore_mode="${PD_OPT_SNELL_V6_MODE:-default}" ;; esac
-        runtime_mode="unsafe-raw"
+        case "$current_mode" in default|unshaped) restore_mode="$current_mode" ;; *) restore_mode=default ;; esac
+        runtime_mode=unshaped
     fi
     snell_configure "$inner" "$psk" 127.0.0.1 "$runtime_mode"
     systemctl restart snell || die "Snell切换本机后端监听失败"
@@ -2849,6 +2851,7 @@ snell_enable_shadowtls_impl() {
     verify_and_record_listen_families snell "$port" tcp shadowtls-snell \
         || die "ShadowTLS公网监听地址族验证失败"
     info "已在不重装Snell的情况下启用ShadowTLS"
+    if [ "$major" = 6 ]; then info "请同步更新 Surge 的 ShadowTLS 设置并选择 mode=$runtime_mode"; fi
 }
 
 snell_disable_shadowtls() {
@@ -2860,7 +2863,7 @@ snell_disable_shadowtls() {
 }
 
 snell_disable_shadowtls_impl() {
-    local port psk major restore_mode="" unit="$SYSTEMD_DIR/shadowtls-snell.service"
+    local port psk major restore_mode="" unit="$SYSTEMD_DIR/shadowtls-snell.service" shadow_dir
     port=$(state_get snell port); psk=$(conf_value psk "$(pdir snell)/snell.conf" || true)
     major=$(snell_installed_major)
     [ -n "$port" ] && [ -n "$psk" ] || die "Snell端口或PSK缺失"
@@ -2869,11 +2872,12 @@ snell_disable_shadowtls_impl() {
         case "$restore_mode" in default|unshaped) ;; *) restore_mode="default" ;; esac
     fi
     unit_is_pd_owned "$unit" || die "ShadowTLS unit所有权无法确认"
+    shadow_dir=$(pdir shadowtls) || return 1
+    [ -d "$shadow_dir" ] && [ ! -L "$shadow_dir" ] && [ -f "$shadow_dir/.pd-proxy-owned" ] \
+        || die "ShadowTLS目录所有权无法确认"
     systemctl disable --now shadowtls-snell >/dev/null || die "停止ShadowTLS失败"
-    rm -f "$unit"
-    [ ! -L /opt/shadowtls ] || die "拒绝删除ShadowTLS符号链接目录"
-    [ -f /opt/shadowtls/.pd-proxy-owned ] || die "ShadowTLS目录所有权无法确认"
-    rm -rf /opt/shadowtls
+    rm -f "$unit" || die "移除 ShadowTLS unit 失败"
+    rm -rf -- "$shadow_dir" || die "移除 ShadowTLS 目录失败"
     if [ "$major" != 6 ]; then
         PD_LISTEN_FAMILY=ipv4
         prepare_listen_family
@@ -2888,6 +2892,46 @@ snell_disable_shadowtls_impl() {
     verify_and_record_listen_families snell "$port" tcp snell \
         || die "普通Snell监听地址族验证失败"
     info "已关闭ShadowTLS并恢复普通Snell；Snell版本和PSK保持不变"
+    if [ "$major" = 6 ]; then info "请在 Surge 关闭 ShadowTLS 并选择 mode=$restore_mode"; fi
+}
+
+# 仅在用户确认后迁移旧配置。写锁内复核两层服务，避免菜单打开期间节点已变化。
+snell_migrate_shadowtls_mode() {
+    local conf unit="$SYSTEMD_DIR/shadowtls-snell.service" inner candidate
+    conf="$(pdir snell)/snell.conf"
+    state_installed snell && [ "$(snell_installed_major)" = 6 ] &&
+        [ "$(state_get snell shadowtls_enabled)" = 1 ] &&
+        unit_is_pd_owned "$SYSTEMD_DIR/snell.service" && unit_is_pd_owned "$unit" &&
+        [ -f "$conf" ] && [ ! -L "$conf" ] && [ "$(snell_current_mode)" = unsafe-raw ] ||
+        { err "仅可迁移 PD 管理的 Snell v6 + ShadowTLS 旧版 unsafe-raw 节点"; return 1; }
+    inner=$(state_get snell shadowtls_backend_port) || return 1
+    [[ "$inner" =~ ^[0-9]+$ ]] && [ "$(conf_value listen "$conf")" = "127.0.0.1:$inner" ] &&
+        [ "$(unit_arg_value --server "$unit")" = "127.0.0.1:$inner" ] ||
+        { err "ShadowTLS 后端与 Snell 监听不一致，已取消迁移"; return 1; }
+    systemctl is-active --quiet snell && systemctl is-active --quiet shadowtls-snell &&
+        verify_running_protocol snell verify_only ||
+        { err "请先检查 Snell 和 ShadowTLS 的运行状态及监听"; return 1; }
+
+    # 只替换唯一的旧 mode 行，保留原有密钥、监听和其他配置。
+    mktemp_pd candidate
+    awk '
+        /^[[:space:]]*mode[[:space:]]*=/ {
+            if (++count != 1 || $0 !~ /=[[:space:]]*unsafe-raw[[:space:]]*$/) exit 1
+            sub(/unsafe-raw/, "unshaped")
+        }
+        { print }
+        END { if (count != 1) exit 1 }
+    ' "$conf" > "$candidate" || { err "无法安全替换 Snell 模式，已取消迁移"; return 1; }
+    transaction_begin snell || { transaction_discard_unstarted; return 1; }
+    transaction_run snell_migrate_shadowtls_mode_impl "$conf" "$candidate"
+}
+
+snell_migrate_shadowtls_mode_impl() {
+    atomic_write_file "$1" 600 < "$2" || die "写入 Snell 配置失败"
+    systemctl restart snell shadowtls-snell || die "重启 Snell 与 ShadowTLS 失败"
+    verify_running_protocol snell || die "Snell、ShadowTLS 或监听地址族验证失败"
+    state_set_fields snell snell_mode=unshaped || die "保存 Snell 模式失败"
+    info "服务端已切换到 unshaped。请将所有客户端的 Snell v6 模式改为 unshaped，保留 ShadowTLS，再验证真实代理请求。"
 }
 
 snell_reconfigure_shadowtls() {
@@ -3662,7 +3706,7 @@ install_protocol_impl() {
     if [ "$proto" = snell ] && [ "$PD_OPT_SNELL_MAJOR" = 6 ]; then
         snell_restore_mode="$PD_OPT_SNELL_V6_MODE"
         snell_runtime_mode="$snell_restore_mode"
-        [ "$PD_OPT_SNELL_MODE" = shadowtls ] && snell_runtime_mode="unsafe-raw"
+        [ "$PD_OPT_SNELL_MODE" = shadowtls ] && snell_runtime_mode=unshaped
     fi
     if [ "$proto" = "snell" ] && [ "$PD_OPT_SNELL_MODE" = "shadowtls" ]; then
         # ShadowTLS模式：Snell仅监听本机内部端口，ShadowTLS接管原公网端口。
@@ -4318,6 +4362,9 @@ show_status() {
             printf '%s  %s\n' "$name" "$(ui_service_state "$(psvc "$proto")")"
             printf '  端口 %s | 服务端 %s\n' "${port:-未知}" "${ver:-未知}"
             if [ "$proto" = snell ]; then
+                if [ "$(snell_installed_major)" = 6 ]; then
+                    snell_show_mode
+                fi
                 if [ -f "$SYSTEMD_DIR/shadowtls-snell.service" ]; then
                     printf '  ShadowTLS: %s\n' "$(ui_service_state shadowtls-snell)"
                 else
@@ -6170,6 +6217,9 @@ doctor_protocol_extra() {
             conf="$(pdir snell)/snell.conf"
             if [ -r "$conf" ] && [ -n "$(conf_value psk "$conf" 2>/dev/null || true)" ]; then
                 doctor_add snell.config ok "snell.conf 可读且 PSK 存在"
+                if [ "$(snell_installed_major)" = 6 ] && [ "$(snell_current_mode)" = unsafe-raw ]; then
+                    doctor_add snell.mode warn "unsafe-raw 未启用 Snell 加密。使用 ShadowTLS 的旧节点可在 Snell 深入管理 [11] 迁移到 unshaped"
+                fi
             else
                 doctor_add snell.config fail "snell.conf 或 PSK 缺失"
             fi
@@ -6237,7 +6287,7 @@ pd_static_self_test() {
         resolve_proto protocol_transport port_var_name validate_port validate_hostname validate_hostport \
         state_get state_set state_del state_installed \
         write_systemd register_and_start install_protocol uninstall_protocol upgrade_protocol restart_service stop_service start_service \
-        snell_get_version snell_download snell_configure snell_output snell_installed_major \
+        snell_get_version snell_download snell_configure snell_output snell_installed_major snell_migrate_shadowtls_mode \
         hy2_get_version hy2_download hy2_configure hy2_output validate_hy2_hop \
         vless_get_version vless_download vless_configure vless_output \
         anytls_backend anytls_get_version anytls_download anytls_configure anytls_service_args anytls_output \
@@ -6327,6 +6377,9 @@ menu_snell_config() {
     echo -e "  ${MAGENTA}Snell v${PD_OPT_SNELL_MAJOR}是否配置ShadowTLS${RESET}"
     echo "  [1] 普通Snell"
     echo "  [2] 配置ShadowTLS（后续可随时关闭）"
+    if [ "$PD_OPT_SNELL_MAJOR" = 6 ]; then
+        echo "  v6 直连默认使用 default，配合 ShadowTLS 使用 unshaped，两者均加密。"
+    fi
     echo -ne "  选择 [1]: "
     menu_choice cc "1 2 B" "1" || return $?
     case "$cc" in
@@ -6531,8 +6584,17 @@ menu_protocol_manage_generic() {
     done
 }
 
+snell_show_mode() {
+    case "${1-$(snell_current_mode)}" in
+        default) echo "  模式 default（加密、流量整形）" ;;
+        unshaped) echo "  模式 unshaped（加密、无流量整形）" ;;
+        unsafe-raw) warn "模式 unsafe-raw（Snell 未加密）" ;;
+        *) echo "  模式未明确配置" ;;
+    esac
+}
+
 menu_snell_manage() {
-    local cc confirm major version port sts
+    local cc confirm major version port sts mode choices
     while true; do
         major=$(snell_installed_major 2>/dev/null || echo "?")
         version=$(state_get snell version 2>/dev/null || true)
@@ -6541,13 +6603,23 @@ menu_snell_manage() {
         echo ""
         echo -e "  ${MAGENTA}Snell深入管理${RESET}"
         echo -e "  版本: ${GREEN}v${major} (${version:-未知})${RESET}  端口: ${port:-未知}  ShadowTLS: ${sts}"
+        mode=""
+        if [ "$major" = 6 ]; then
+            mode=$(snell_current_mode)
+            snell_show_mode "$mode"
+        fi
         echo "  [1] 查看状态与配置    [2] 输出Surge配置"
         echo "  [3] 启用ShadowTLS     [4] 修改ShadowTLS"
         echo "  [5] 关闭ShadowTLS     [6] 升级当前大版本服务端"
         echo "  [7] 重启              [8] 停止/启动"
         echo "  [9] 查看日志          [10] 卸载Snell"
+        choices="1 2 3 4 5 6 7 8 9 10 B"
+        if [ "$mode" = unsafe-raw ] && [ -f "$SYSTEMD_DIR/shadowtls-snell.service" ]; then
+            echo "  [11] 启用 Snell 加密（迁移到 unshaped）"
+            choices+=" 11"
+        fi
         echo "  [B] 返回  [Q] 退出"
-        echo -ne "  选择: "; menu_choice cc "1 2 3 4 5 6 7 8 9 10 B" "" || return $?
+        echo -ne "  选择: "; menu_choice cc "$choices" "" || return $?
         case "$cc" in
             1) show_status; menu_action show_config_only snell ;;
             2) menu_action show_config_only snell ;;
@@ -6566,6 +6638,15 @@ menu_snell_manage() {
                 fi ;;
             9) menu_action show_log snell ;;
             10) menu_action run_write_locked uninstall_protocol snell; return 1 ;;
+            11)
+                warn "将重启 Snell 和 ShadowTLS，现有连接会中断。服务或监听检查失败时自动尝试回滚。"
+                echo "  成功后，所有客户端都要改为 unshaped 才能重新连接，请准备好独立的管理通道。"
+                printf '  确认迁移？输入 yes 继续，默认取消: '
+                if IFS= read -r confirm && [ "$confirm" = yes ]; then
+                    menu_action run_write_locked snell_migrate_shadowtls_mode
+                else
+                    info "已取消"
+                fi ;;
             [Bb]) return 1 ;;
             [Qq]) info "再见 👋"; exit 0 ;;
             *) warn "无效选择" ;;

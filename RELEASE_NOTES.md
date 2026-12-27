@@ -1,4 +1,13 @@
-# v4.2.2（待发布）
+# v4.2.3
+
+## Snell v6 与 ShadowTLS
+
+- 新装或新启用 ShadowTLS 时使用 `unshaped`，保留 Snell 加密。直连默认使用 `default`，关闭 ShadowTLS 后恢复原直连模式。Snell v4/v5 行为不变。
+- 修复 IPv6 配置修复流程强制写入 `unsafe-raw` 的问题。更新管理脚本、升级服务端和修改 ShadowTLS 参数均保留已有节点模式。
+- `pd --status` 和 Snell 管理菜单显示 v6 模式，`pd --doctor` 提醒 `unsafe-raw` 未启用 Snell 加密。
+- 旧版 Snell v6 + ShadowTLS 节点可以在“协议管理 → Snell → [11] 启用 Snell 加密”中手动迁移。确认后两层服务会短暂中断，服务或监听检查失败会尝试回滚。切换成功后需同步所有客户端的模式并验证真实代理请求。
+
+# v4.2.2
 
 ## 更新中心
 
