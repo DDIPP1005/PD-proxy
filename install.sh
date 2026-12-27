@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-# PD-proxy — 多协议代理一键部署脚本 v4.2.3
+# PD-proxy — 多协议代理一键部署脚本 v4.2.4
 # 协议: Snell v4/v5/v6（ShadowTLS 可选）| Hysteria2 | VLESS Reality | AnyTLS
 # 仓库: https://github.com/DDIPP1005/PD-proxy
 # ============================================================
@@ -13,7 +13,7 @@ umask 077
 # bash 4.0+ 必需（关联数组）
 [ "${BASH_VERSINFO[0]:-0}" -ge 4 ] || { echo "需要 Bash 4.0+（Debian/Ubuntu 默认满足；macOS /bin/bash 3.2 不支持），当前: ${BASH_VERSION:-unknown}" >&2; exit 1; }
 
-VERSION="4.2.3"
+VERSION="4.2.4"
 DEFAULT_SCRIPT_URL="https://raw.githubusercontent.com/DDIPP1005/PD-proxy/main/install.sh"
 SCRIPT_URL="${PD_SCRIPT_URL:-$DEFAULT_SCRIPT_URL}"
 _PD_SCRIPT_SOURCE="${BASH_SOURCE[0]}"
@@ -57,6 +57,7 @@ PD-proxy v${VERSION} — 多协议代理一键部署
 升级组件: snell | shadowtls | hy2 | vless | anytls
 Snell 仅在当前大版本内升级，v6 允许 Beta/RC。服务端升级可能中断连接。
 重复安装默认保留现有配置和版本。切换 ShadowTLS 请用 Snell 管理菜单。
+Snell v6 直连时可在 Snell 深入管理 [11] 切换 default / unshaped，确认后只重启 Snell。
 Snell v6 新启用 ShadowTLS 时使用 unshaped（保留加密）。旧 unsafe-raw 节点可在
 Snell 深入管理中选择 [11] 迁移，成功后需同步修改客户端模式。
 
@@ -351,7 +352,7 @@ write_lock_release() {
 
 write_worker_operation_allowed() {
     case "$1" in
-        snell_migrate_shadowtls_mode) return 0 ;;
+        snell_migrate_shadowtls_mode|snell_switch_direct_mode) return 0 ;;
         self_install|install_protocol|uninstall_protocol|upgrade_protocol|restart_service|stop_service|start_service|run_export|enable_bbr|enable_bbrv3_kernel|remove_all|snell_enable_shadowtls|snell_disable_shadowtls|snell_reconfigure_shadowtls|forward_add_rule|forward_update_rule|forward_set_rule_enabled|forward_delete_rule|forward_repair_rules|forward_remove_all)
             return 0 ;;
         *) [ "${_PD_WRITE_TEST_MODE:-${PD_TEST_MODE:-0}}" = 1 ] ;;
@@ -2895,6 +2896,62 @@ snell_disable_shadowtls_impl() {
     if [ "$major" = 6 ]; then info "请在 Surge 关闭 ShadowTLS 并选择 mode=$restore_mode"; fi
 }
 
+# 只替换唯一且与预期一致的 mode 行，保留监听、密钥和其他配置。
+snell_prepare_mode_config() {
+    local conf="$1" candidate="$2" current="$3" target="$4"
+    case "$target" in default|unshaped) ;; *) return 1 ;; esac
+    awk -v current="$current" -v target="$target" '
+        /^[[:space:]]*mode[[:space:]]*=/ {
+            value=$0
+            sub(/^[^=]*=[[:space:]]*/, "", value)
+            sub(/[[:space:]]+$/, "", value)
+            if (++count != 1 || value != current) exit 1
+            sub(/(default|unshaped|unsafe-raw)[[:space:]]*$/, target)
+        }
+        { print }
+        END { if (count != 1) exit 1 }
+    ' "$conf" > "$candidate" || { err "无法安全替换 Snell 模式，配置未修改"; return 1; }
+}
+
+snell_switch_direct_mode() {
+    local expected="$1" target="$2" conf unit="$SYSTEMD_DIR/shadowtls-snell.service" work
+    conf="$(pdir snell)/snell.conf"
+    case "$expected" in default|unshaped) ;; *) err "原直连模式无效"; return 1 ;; esac
+    case "$target" in default|unshaped) ;; *) err "目标直连模式无效"; return 1 ;; esac
+    # 菜单确认后才取得写锁，必须重新检查当前配置和 ShadowTLS 状态。
+    state_installed snell && [ "$(snell_installed_major)" = 6 ] &&
+        unit_is_pd_owned "$SYSTEMD_DIR/snell.service" &&
+        [ "$(state_get snell shadowtls_enabled)" = 0 ] && [ ! -e "$unit" ] && [ ! -L "$unit" ] &&
+        [ -f "$conf" ] && [ ! -L "$conf" ] && [ "$(snell_current_mode)" = "$expected" ] ||
+        { err "Snell v6 直连配置已变化或无法确认，请重新检查"; return 1; }
+    if [ "$expected" = "$target" ]; then info "当前已是 ${target}，无需重启"; return 0; fi
+    assert_owned_resources_safe snell || return 1
+    systemctl is-active --quiet snell && verify_running_protocol snell verify_only ||
+        { err "请先检查 Snell 的运行状态和监听"; return 1; }
+
+    # 直连切换只写 snell.conf，最后一步原子提交状态。回滚无需操作其他服务或防火墙。
+    mktemp_dir_pd work
+    cp -p "$conf" "$work/original" || { err "备份 Snell 配置失败"; return 1; }
+    snell_prepare_mode_config "$work/original" "$work/candidate" "$expected" "$target" || return 1
+    atomic_write_file "$conf" 600 < "$work/candidate" || { err "写入 Snell 配置失败"; return 1; }
+    if (
+        systemctl restart snell || exit 1
+        verify_running_protocol snell verify_only || exit 1
+        state_set_fields snell "snell_mode=$target" || exit 1
+    ); then
+        info "Snell 直连模式已切换到 ${target}。请在 Surge 选择 ${target}，保持 ShadowTLS 关闭，再验证真实代理请求。"
+        return 0
+    fi
+    err "Snell 切换失败，正在恢复原配置"
+    if atomic_write_file "$conf" 600 < "$work/original" &&
+        systemctl restart snell && verify_running_protocol snell verify_only; then
+        info "已恢复 $expected 模式，客户端无需修改"
+    else
+        err "Snell 回滚未能确认成功，请检查配置、服务和监听"
+    fi
+    return 1
+}
+
 # 仅在用户确认后迁移旧配置。写锁内复核两层服务，避免菜单打开期间节点已变化。
 snell_migrate_shadowtls_mode() {
     local conf unit="$SYSTEMD_DIR/shadowtls-snell.service" inner candidate
@@ -2912,16 +2969,8 @@ snell_migrate_shadowtls_mode() {
         verify_running_protocol snell verify_only ||
         { err "请先检查 Snell 和 ShadowTLS 的运行状态及监听"; return 1; }
 
-    # 只替换唯一的旧 mode 行，保留原有密钥、监听和其他配置。
     mktemp_pd candidate
-    awk '
-        /^[[:space:]]*mode[[:space:]]*=/ {
-            if (++count != 1 || $0 !~ /=[[:space:]]*unsafe-raw[[:space:]]*$/) exit 1
-            sub(/unsafe-raw/, "unshaped")
-        }
-        { print }
-        END { if (count != 1) exit 1 }
-    ' "$conf" > "$candidate" || { err "无法安全替换 Snell 模式，已取消迁移"; return 1; }
+    snell_prepare_mode_config "$conf" "$candidate" unsafe-raw unshaped || return 1
     transaction_begin snell || { transaction_discard_unstarted; return 1; }
     transaction_run snell_migrate_shadowtls_mode_impl "$conf" "$candidate"
 }
@@ -2961,21 +3010,27 @@ snell_reconfigure_shadowtls_impl() {
 }
 
 # ---- Hysteria2 ----
+HY2_RELEASE_REPO="HyNetworks/hysteria"
+
 hy2_get_version() {
-    local v
-    v=$(curl_https -fs --retry 3 --max-time 15 "https://api.github.com/repos/apernet/hysteria/releases/latest" 2>/dev/null \
-        | json_tag_name | sed 's#^app/##' || true)
-    [ -n "$v" ] && echo "$v" || die "Hysteria2 版本检测失败，请检查 GitHub 是否可达"
+    local tag
+    # GitHub 仓库迁移时 API 会返回 301。传输失败时不能使用已收到的部分响应。
+    tag=$(curl_https -fsSL --max-redirs 3 --retry 3 --max-time 15 \
+        "https://api.github.com/repos/${HY2_RELEASE_REPO}/releases/latest" 2>/dev/null | json_tag_name) \
+        || { err "Hysteria2 无法读取 GitHub 发布信息"; return 1; }
+    [[ "$tag" =~ ^app/v2\.[0-9]{1,8}\.[0-9]{1,8}$ ]] \
+        || { err "Hysteria2 发布标签不符合 app/v2.x.y 格式"; return 2; }
+    printf '%s\n' "${tag#app/}"
 }
 
 hy2_download() {
     local ver="$1" target="${2:-$(pbin hy2)}"
-    local url="https://github.com/apernet/hysteria/releases/download/app/${ver}/hysteria-linux-${ARCH}"
+    local url="https://github.com/${HY2_RELEASE_REPO}/releases/download/app/${ver}/hysteria-linux-${ARCH}"
     step "下载 Hysteria2 $ver ..."
     mkdir -p "${target%/*}" || return 1
     local tmpbin
     mktemp_pd tmpbin
-    download_https "$url" "$tmpbin" "Hysteria2 $ver" "apernet/hysteria" "app/$ver" \
+    download_https "$url" "$tmpbin" "Hysteria2 $ver" "$HY2_RELEASE_REPO" "app/$ver" \
         || { rm -f "$tmpbin"; die "Hysteria2 下载失败: $url"; }
     verify_download "$tmpbin" "Hysteria2" 5000000 || return 1
     chmod 755 "$tmpbin" || return 1
@@ -3944,7 +3999,15 @@ inspect_update() {
             backend=$(anytls_backend) || return 1
             UPDATE_NAME="AnyTLS ($backend)"
             candidate=$(anytls_get_version) || return 1 ;;
-        hy2|vless|shadowtls) candidate=$("${component}_get_version") || return 1 ;;
+        hy2)
+            candidate=$(hy2_get_version) || {
+                case "$?" in
+                    2) UPDATE_HINT="版本查询失败，GitHub 未返回有效的 app/v2.x.y 发布标签" ;;
+                    *) UPDATE_HINT="版本查询失败，无法读取 GitHub API，请检查网络或请求限额" ;;
+                esac
+                return 1
+            } ;;
+        vless|shadowtls) candidate=$("${component}_get_version") || return 1 ;;
         *) return 1 ;;
     esac
     valid_update_version "$candidate" || return 1
@@ -6288,6 +6351,7 @@ pd_static_self_test() {
         state_get state_set state_del state_installed \
         write_systemd register_and_start install_protocol uninstall_protocol upgrade_protocol restart_service stop_service start_service \
         snell_get_version snell_download snell_configure snell_output snell_installed_major snell_migrate_shadowtls_mode \
+        snell_switch_direct_mode snell_prepare_mode_config menu_snell_direct_mode \
         hy2_get_version hy2_download hy2_configure hy2_output validate_hy2_hop \
         vless_get_version vless_download vless_configure vless_output \
         anytls_backend anytls_get_version anytls_download anytls_configure anytls_service_args anytls_output \
@@ -6593,6 +6657,23 @@ snell_show_mode() {
     esac
 }
 
+menu_snell_direct_mode() {
+    local current="$1" choice target confirm
+    echo "  Snell v6 直连模式管理（当前 ${current}）"
+    echo "  [1] default    加密和流量整形（推荐）"
+    echo "  [2] unshaped   加密，关闭流量整形"
+    echo "  [B] 返回       [Q] 退出"
+    printf '  选择: '
+    menu_choice choice "1 2 B" "" || return $?
+    case "$choice" in 1) target=default ;; 2) target=unshaped ;; *) return 2 ;; esac
+    if [ "$current" = "$target" ]; then info "当前已是 ${target}，无需重启"; return 0; fi
+    warn "$current → $target 将只重启 Snell，连接会短暂中断。启动或监听检查失败时自动尝试回滚。"
+    echo "  请保留独立的管理连接。成功后，所有客户端需同步改为 ${target}，保持 ShadowTLS 关闭。"
+    printf '  确认切换？输入 yes 继续，默认取消: '
+    IFS= read -r confirm && [ "$confirm" = yes ] || { _PD_MENU_CANCELLED=1; return 2; }
+    run_write_locked snell_switch_direct_mode "$current" "$target"
+}
+
 menu_snell_manage() {
     local cc confirm major version port sts mode choices
     while true; do
@@ -6617,6 +6698,10 @@ menu_snell_manage() {
         if [ "$mode" = unsafe-raw ] && [ -f "$SYSTEMD_DIR/shadowtls-snell.service" ]; then
             echo "  [11] 启用 Snell 加密（迁移到 unshaped）"
             choices+=" 11"
+        elif [[ "$mode" = default || "$mode" = unshaped ]] && [ "$sts" = 未启用 ] &&
+            [ "$(state_get snell shadowtls_enabled)" = 0 ]; then
+            echo "  [11] Snell v6 直连模式管理"
+            choices+=" 11"
         fi
         echo "  [B] 返回  [Q] 退出"
         echo -ne "  选择: "; menu_choice cc "$choices" "" || return $?
@@ -6639,6 +6724,10 @@ menu_snell_manage() {
             9) menu_action show_log snell ;;
             10) menu_action run_write_locked uninstall_protocol snell; return 1 ;;
             11)
+                if [ "$mode" != unsafe-raw ]; then
+                    menu_action menu_snell_direct_mode "$mode"
+                    continue
+                fi
                 warn "将重启 Snell 和 ShadowTLS，现有连接会中断。服务或监听检查失败时自动尝试回滚。"
                 echo "  成功后，所有客户端都要改为 unshaped 才能重新连接，请准备好独立的管理通道。"
                 printf '  确认迁移？输入 yes 继续，默认取消: '

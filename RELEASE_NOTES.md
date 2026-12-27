@@ -1,3 +1,17 @@
+# v4.2.4
+
+## Snell v6 直连模式管理
+
+- 在“协议管理 → Snell → [11] Snell v6 直连模式管理”中切换 `default` 和 `unshaped`。选择当前模式不会重启，输入 `yes` 确认变更后只重启 Snell。
+- 切换时保留端口、密钥、监听配置和版本。重启、监听检查或状态保存失败时自动尝试回滚。切换成功后需同步客户端模式并验证真实代理请求。
+- 保留旧版 Snell v6 + ShadowTLS 节点的 [11] 加密迁移入口。Snell v4/v5 的菜单不变。
+
+## Hysteria2 版本查询
+
+- 修复旧 GitHub 仓库地址返回 HTTP 301 时无法查询版本的问题。查询、下载和校验摘要统一使用 `HyNetworks/hysteria`。
+- 版本查询最多跟随三次 HTTPS 跳转。请求失败或未收到有效的 `app/v2.x.y` 标签时，更新中心会分别提示原因，停止该组件的安装或升级。
+- 已安装的节点只需更新管理脚本，再用 `sudo pd --check-update` 检查版本。此操作不会升级或重启 Hysteria2。
+
 # v4.2.3
 
 ## Snell v6 与 ShadowTLS

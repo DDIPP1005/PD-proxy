@@ -228,6 +228,62 @@ test_stage_protocol_failure_isolated() {
     [ -z "$(find "$TMPDIR" -mindepth 1 -print -quit)" ]
 }
 
+test_hy2_update_source() {
+    local _PD_VERSION_QUERY=1 output
+    pname() { echo Hysteria2; }
+    pkey() { echo "$1"; }
+    state_installed() { return 0; }
+    state_get() { [ "$2" = version ] && echo v2.9.0; }
+    curl_https() {
+        [ "${!#}" = https://api.github.com/repos/HyNetworks/hysteria/releases/latest ] || return 1
+        case " $* " in
+            *" -fsSL "*|*" --location "*) printf '{"tag_name": "app/v2.14.1"}\n' ;;
+            *) printf '{"message":"Moved Permanently"}\n' ;;
+        esac
+    }
+    inspect_update hy2
+    [ "$UPDATE_STATUS" = newer ]
+    [ "$UPDATE_TARGET" = v2.14.1 ]
+    output=$(display_update)
+    grep -Fq 'Hysteria2  v2.9.0 → v2.14.1' <<< "$output"
+    curl_https() { printf '{"message":"Moved Permanently"}\n'; }
+    if inspect_update hy2 2>/dev/null; then return 1; fi
+    [ -z "$UPDATE_TARGET" ] && [[ "$UPDATE_HINT" = *"发布标签"* ]] || return 1
+    curl_https() { return 22; }
+    if inspect_update hy2 2>/dev/null; then return 1; fi
+    [ -z "$UPDATE_TARGET" ] && [[ "$UPDATE_HINT" = *"GitHub API"* ]] || return 1
+}
+
+test_hy2_bad_release_responses() {
+    local body result rc
+    curl_https() { printf '%s\n' "$body"; }
+    for body in '{"message":"Moved Permanently"}' '{"tag_name":"core/v2.9.0"}' \
+        '{"tag_name":"app/v3.0.0"}' '{"tag_name":"app/v2.9.0/other"}' '<html>error</html>'; do
+        rc=0
+        result=$(hy2_get_version 2>/dev/null) || rc=$?
+        [ "$rc" = 2 ] && [ -z "$result" ] || return 1
+    done
+    # A failed transfer can still have delivered a line containing a valid tag.
+    curl_https() { printf '{"tag_name":"app/v2.9.0"}\n'; return 18; }
+    rc=0
+    result=$(hy2_get_version 2>/dev/null) || rc=$?
+    [ "$rc" = 1 ] && [ -z "$result" ] || return 1
+}
+
+test_hy2_release_assets() {
+    local ARCH
+    download_https() {
+        [ "$1" = "https://github.com/HyNetworks/hysteria/releases/download/app/v2.14.1/hysteria-linux-$ARCH" ] &&
+            [ "$4" = HyNetworks/hysteria ] && [ "$5" = app/v2.14.1 ] || return 1
+        printf '\177ELFraw' > "$2"
+    }
+    stat() { echo 5000001; }
+    for ARCH in amd64 arm64; do
+        stage_protocol_binary hy2 v2.14.1 "$TEST_ROOT/hy2-$ARCH" >/dev/null 2>&1
+        [ -x "$TEST_ROOT/hy2-$ARCH" ]
+    done
+}
+
 test_shadowtls_version_detection() {
     local bin="$TEST_ROOT/shadowtls-version"
     curl_https() { printf '{"tag_name":"v0.2.25"}\n'; }
@@ -681,6 +737,7 @@ MOCK
     grep -Fq 'shadowtls' <<< "$output"
     grep -Fq 'unshaped（保留加密）' <<< "$output"
     grep -Fq '[11] 迁移' <<< "$output"
+    grep -Fq '[11] 切换 default / unshaped' <<< "$output"
     output=$("$script" --check-update)
     grep -Fq 'sudo pd --update' <<< "$output"
     [ "$(grep -c '未安装' <<< "$output")" = 5 ]
@@ -956,6 +1013,115 @@ test_snell_migration_menu() {
     ( menu_snell_manage ) <<< $'11\nyes\nQ' >/dev/null
     [ "$(cat "$UPGRADE_LOG")" = snell_migrate_shadowtls_mode ]
     snell_configure 53000 fixture 127.0.0.1 unshaped
+    ( menu_snell_manage ) <<< Q > "$UPGRADE_ROOT/result"
+    if grep -Fq '[11]' "$UPGRADE_ROOT/result"; then return 1; fi
+}
+
+setup_snell_direct_fixture() {
+    setup_snell_mode_fixture "direct-$1"
+    rm -f "$SHADOW_UNIT"
+    snell_configure 443 fixture auto default
+    printf '# preserved\n' >> "$SNELL_CONF"
+    state_set_fields snell shadowtls_enabled=0 shadowtls_backend_port= snell_mode=default snell_mode_before_shadowtls=
+    cp "$SNELL_CONF" "$UPGRADE_ROOT/original-conf"
+    cp "$STATE_FILE" "$UPGRADE_ROOT/original-state"
+}
+
+test_snell_direct_round_trip() {
+    setup_snell_direct_fixture switch
+    local output
+    _PD_WRITE_TEST_MODE=0 write_worker_operation_allowed snell_switch_direct_mode
+    snell_switch_direct_mode default default >/dev/null
+    [ ! -s "$UPGRADE_LOG" ]
+    output=$(snell_switch_direct_mode default unshaped)
+    grep -Fq 'Surge 选择 unshaped' <<< "$output"
+    sed 's/^mode = default$/mode = unshaped/' "$UPGRADE_ROOT/original-conf" > "$UPGRADE_ROOT/expected"
+    cmp -s "$SNELL_CONF" "$UPGRADE_ROOT/expected"
+    [ "$(state_get snell snell_mode)" = unshaped ]
+    output=$(show_config_only snell)
+    [ "$(grep -c 'version=6, mode=unshaped' <<< "$output")" = 2 ]
+    snell_switch_direct_mode unshaped default >/dev/null
+    cmp -s "$SNELL_CONF" "$UPGRADE_ROOT/original-conf"
+    cmp -s "$STATE_FILE" "$UPGRADE_ROOT/original-state"
+    [ "$(grep -Fxc 'restart snell' "$UPGRADE_LOG")" = 2 ]
+    if grep -Ev '^(is-active --quiet snell|verify 443 snell|restart snell)$' "$UPGRADE_LOG" >/dev/null; then return 1; fi
+}
+
+test_snell_direct_guards() {
+    setup_snell_direct_fixture guards
+    if snell_switch_direct_mode default unsafe-raw >/dev/null 2>&1; then return 1; fi
+    if snell_switch_direct_mode unshaped default >/dev/null 2>&1; then return 1; fi
+    for major in 4 5; do
+        state_set snell snell_major "$major"
+        if snell_switch_direct_mode default unshaped >/dev/null 2>&1; then return 1; fi
+    done
+    state_set_fields snell snell_major=6 shadowtls_enabled=1
+    if snell_switch_direct_mode default unshaped >/dev/null 2>&1; then return 1; fi
+    state_set snell shadowtls_enabled 0
+    : > "$SHADOW_UNIT"
+    if snell_switch_direct_mode default unshaped >/dev/null 2>&1; then return 1; fi
+    rm -f "$SHADOW_UNIT"
+    cmp -s "$SNELL_CONF" "$UPGRADE_ROOT/original-conf"
+    echo 'mode = default' >> "$SNELL_CONF"
+    if snell_switch_direct_mode default unshaped >/dev/null 2>&1; then return 1; fi
+    [ "$(grep -c '^mode = default' "$SNELL_CONF")" = 2 ]
+    if grep -q '^restart ' "$UPGRADE_LOG"; then return 1; fi
+}
+
+test_snell_direct_rollback() {
+    local failure rc
+    for failure in restart ipv6 state; do
+        (
+            setup_snell_direct_fixture "rollback-$failure"
+            case "$failure" in
+                restart)
+                    systemctl() {
+                        echo "$*" >> "$UPGRADE_LOG"
+                        [ "$1" != restart ] || [ "$(snell_current_mode)" = default ]
+                    } ;;
+                ipv6) FAIL_IPV6=1 ;;
+                state) state_set_fields() { return 1; } ;;
+            esac
+            set +e
+            ( set -e; snell_switch_direct_mode default unshaped ) > "$UPGRADE_ROOT/result" 2>&1
+            rc=$?
+            set -e
+            [ "$rc" -ne 0 ]
+            grep -Fq '已恢复 default 模式' "$UPGRADE_ROOT/result"
+            [ "$(grep -Fxc 'restart snell' "$UPGRADE_LOG")" = 2 ]
+            if grep -Eq 'shadowtls|hysteria|anytls|xray' "$UPGRADE_LOG"; then return 1; fi
+            cmp -s "$SNELL_CONF" "$UPGRADE_ROOT/original-conf"
+            cmp -s "$STATE_FILE" "$UPGRADE_ROOT/original-state"
+        )
+    done
+}
+
+test_snell_direct_stopped_and_failed_restore() {
+    setup_snell_direct_fixture stopped
+    systemctl() { echo "$*" >> "$UPGRADE_LOG"; return 1; }
+    if snell_switch_direct_mode default unshaped >/dev/null 2>&1; then return 1; fi
+    [ "$(cat "$UPGRADE_LOG")" = 'is-active --quiet snell' ]
+    cmp -s "$SNELL_CONF" "$UPGRADE_ROOT/original-conf"
+    systemctl() { [ "$1" != restart ]; }
+    if snell_switch_direct_mode default unshaped > "$UPGRADE_ROOT/result" 2>&1; then return 1; fi
+    grep -Fq '回滚未能确认成功' "$UPGRADE_ROOT/result"
+    cmp -s "$SNELL_CONF" "$UPGRADE_ROOT/original-conf"
+    cmp -s "$STATE_FILE" "$UPGRADE_ROOT/original-state"
+}
+
+test_snell_direct_menu() {
+    setup_snell_direct_fixture menu
+    menu_pause() { :; }
+    run_write_locked() { echo "$*" >> "$UPGRADE_LOG"; }
+    ( menu_snell_manage ) <<< $'11\nB\n11\n1\n11\n2\n\nQ' > "$UPGRADE_ROOT/result"
+    grep -Fq '[11] Snell v6 直连模式管理' "$UPGRADE_ROOT/result"
+    grep -Fq '无需重启' "$UPGRADE_ROOT/result"
+    grep -Fq '已取消' "$UPGRADE_ROOT/result"
+    if menu_snell_direct_mode default <<< 2 >/dev/null; then return 1; fi
+    [ ! -s "$UPGRADE_LOG" ]
+    ( menu_snell_manage ) <<< $'11\n2\nyes\nQ' >/dev/null
+    [ "$(cat "$UPGRADE_LOG")" = 'snell_switch_direct_mode default unshaped' ]
+    state_set snell snell_major 5
     ( menu_snell_manage ) <<< Q > "$UPGRADE_ROOT/result"
     if grep -Fq '[11]' "$UPGRADE_ROOT/result"; then return 1; fi
 }
@@ -2419,6 +2585,11 @@ run_test "legacy migration preserves Snell settings and updates both Surge addre
 run_test "legacy migration rolls back when IPv6 verification fails" test_snell_migration_rollback
 run_test "migration refuses other majors, mismatched backends and ambiguous configs" test_snell_migration_guards
 run_test "legacy mode warns in doctor and the migration menu requires explicit confirmation" test_snell_migration_menu
+run_test "Snell v6 direct switching preserves the configuration, state and both client addresses" test_snell_direct_round_trip
+run_test "Snell direct switching refuses stale, unsafe, ambiguous and ShadowTLS configurations" test_snell_direct_guards
+run_test "Snell direct switching rolls back restart, IPv6 and state failures in isolation" test_snell_direct_rollback
+run_test "Snell direct switching leaves stopped nodes alone and reports unsuccessful recovery" test_snell_direct_stopped_and_failed_restore
+run_test "Snell direct menu respects return, EOF, unchanged mode and explicit confirmation" test_snell_direct_menu
 run_test "AnyTLS stable output keeps the confirmed address and independent TLS SNI" test_anytls_domain_cannot_replace_verified_numeric_host
 run_test "installation wizard cancellation/EOF never starts a write" test_install_wizard_cancel_never_starts_write
 run_test "forward wizard retries only invalid fields and retains earlier input" test_forward_wizard_preserves_prior_fields
@@ -2448,6 +2619,9 @@ run_test "transaction subshell tempfiles are scoped and cleaned" test_transactio
 run_test "zip extraction cleans temp directories on every path" test_extract_zip_binary_cleans_all_paths
 run_test "all upgrade candidates are staged separately using the correct assets" test_stage_protocol_binaries
 run_test "failed staging cleans partial files and preserves existing binaries" test_stage_protocol_failure_isolated
+run_test "Hysteria2 update center follows redirects on the official release API" test_hy2_update_source
+run_test "Hysteria2 rejects invalid app tags and failed transfers with partial data" test_hy2_bad_release_responses
+run_test "Hysteria2 downloads and checksum lookups use the same repository for both architectures" test_hy2_release_assets
 run_test "ShadowTLS versions are read from the existing binary and release tag" test_shadowtls_version_detection
 run_test "speedtest install protects ownership and rolls back atomically" test_speedtest_target_ownership_and_atomic_rollback
 run_test "systemd dollar credentials round-trip literally" test_systemd_dollar_credentials_round_trip

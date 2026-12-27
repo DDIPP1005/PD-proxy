@@ -3,7 +3,7 @@
 > 一个 `pd` 命令，部署和管理 Snell、Hysteria2、VLESS Reality、AnyTLS 与独立 IPv4 端口转发。
 
 <p>
-  <kbd>v4.2.3</kbd>
+  <kbd>v4.2.4</kbd>
   <kbd>Debian / Ubuntu</kbd>
   <kbd>amd64 / arm64</kbd>
   <kbd>Surge / Shadowrocket</kbd>
@@ -86,7 +86,7 @@ sudo env PD_SNELL_MAJOR=6 PD_SNELL_V6_MODE=unshaped \
 
 未设置 `PD_SNELL_MAJOR` 时默认安装 v5。脚本优先从 Snell 官方英文发布说明中的真实下载资产解析所选大版本最新版；无法读取时再探测下载源，最后才使用上次成功缓存。要求官方最新版检测失败时直接停止，可设置 `PD_STRICT_LATEST=1`；需要固定具体版本时使用 `PD_SNELL_VERSION=vX.Y.Z`。
 
-本版改动与升级注意事项见 [v4.2.3 发布说明](RELEASE_NOTES.md)。
+本版改动与升级注意事项见 [v4.2.4 发布说明](RELEASE_NOTES.md)。
 
 ## 交互界面
 
@@ -116,6 +116,7 @@ sudo env PD_SNELL_MAJOR=6 PD_SNELL_V6_MODE=unshaped \
 例如，已在用 Snell v6 + ShadowTLS 时，更新菜单只需执行第一行。Snell 和 ShadowTLS 各有独立版本，可以单独升级。ShadowTLS 的程序版本与握手模式 v2/v3 分开管理。
 
 - Snell v6 允许 Beta、RC。脚本会识别发布说明和版本后缀。只有数字版本号、缺少明确发布标注时，v6 显示“发布类型待确认”。检查和升级需要能确认官方版本，或显式指定 `PD_SNELL_VERSION`。首次安装仍支持下载源探测和缓存回退。
+- Hysteria2 从 [HyNetworks/hysteria](https://github.com/HyNetworks/hysteria/releases/latest) 查询最新正式版，只接受 `app/v2.x.y` 标签。旧脚本因仓库迁移而查询失败时，将管理脚本更新到 v4.2.4 或更高版本，再执行 `sudo pd --check-update`。无需重装或重启 Hysteria2。
 - 版本相同会跳过，目标更旧会拒绝降级。执行升级前先下载并校验候选程序，备份完成后切换。启动、端口或监听地址族验证失败时自动尝试回滚。生产验收仍需真实客户端握手或代理请求。
 - 历史记录位于 `/opt/pd/update-history`，只记录成功更新的 UTC 时间、组件和版本变化。安装前及旧版的历史不会补录。
 
@@ -159,6 +160,17 @@ sudo env PD_SNELL_MODE=shadowtls \
 已经安装 Snell 后，可运行 `sudo pd`，依次进入“协议管理 → Snell → Snell 深入管理”启用、修改或关闭 ShadowTLS。切换时保留 Snell 版本、PSK 和二进制；验证失败会回滚原模式。
 
 Snell v6 直连默认使用 `default`（加密和流量整形）。从 v4.2.3 开始，新装或新启用 ShadowTLS 时使用 `unshaped`，保留 Snell 加密，关闭流量整形。关闭 ShadowTLS 后恢复原直连模式。每次切换后，请按 `sudo pd --config snell` 的输出同步 Surge，避免公开包含凭据的配置。
+
+#### 切换 Snell v6 直连模式
+
+关闭 ShadowTLS 后，如果想从 `unshaped` 改回 `default`，无需重装或手动编辑配置。
+
+1. 确认 Snell v6 正在运行，保留独立的管理连接。运行 `sudo pd`，进入“协议管理 → Snell → [11] Snell v6 直连模式管理”。
+2. 选择 **[1] default**（加密和流量整形，推荐）或 **[2] unshaped**（加密，关闭流量整形）。选择当前模式不会重启。切换模式需输入 `yes` 确认，直接回车取消。
+3. 确认后只重启 Snell，连接会短暂中断。端口、密钥、监听配置和服务端版本保持不变。重启、监听检查或状态保存失败时，脚本会尝试恢复原配置并重新检查 Snell。
+4. 服务端切换成功后，将所有客户端改成相同模式，保持 ShadowTLS 关闭。用真实客户端验证代理请求，双栈节点分别验证 IPv4 和 IPv6。客户端配置错误不会触发服务端回滚。
+
+启用 ShadowTLS 时不提供直连切换选项。旧版 `unsafe-raw` 节点的 [11] 用于下方的加密迁移。
 
 #### 已使用 unsafe-raw 的节点
 
