@@ -1,6 +1,23 @@
-# v4.2.1（待发布）
+# v4.2.2（待发布）
 
-基于 v4.2.0，重点改进管理界面、配置输出和运行检查。本说明不代表 main 已更新或已创建正式 Release。
+## 更新中心
+
+- 运行 `sudo pd`，选择 **[5] 更新中心**，或用 `sudo pd --check-update` 只查版本。每项单独显示当前版本、候选版本与状态。查询失败会单独标出。
+- 交互升级会先说明影响范围，默认取消。版本或后端变化需重新确认。历史记录保留最近 50 次成功更新及 UTC 时间。
+- `sudo pd --update` 只更新管理脚本。空内容、异常版本、语法错误、脚本截断或降级都会中止更新。
+- `sudo pd --upgrade snell` 沿用已安装的大版本。v6 允许 Beta 和 RC。启用 ShadowTLS 的节点切换 Snell 时，两层会短暂中断。
+- `sudo pd --upgrade shadowtls` 单独更新 ShadowTLS 程序，需要 Snell 已在运行。修改 ShadowTLS 配置会复用已有二进制。
+- Hysteria2、VLESS 和 AnyTLS 分别使用 `sudo pd --upgrade hy2`、`sudo pd --upgrade vless` 和 `sudo pd --upgrade anytls`。修复了这三种升级误停 ShadowTLS 的问题。
+
+## 升级保护与兼容性
+
+- 重复安装保留现有程序和模式。服务端升级跳过相同版本，拒绝降级。脚本在停服前完成下载、校验和备份，切换或验证失败时自动尝试回滚。
+- Hysteria2 跳跃服务在修改前会检查整张 nftables 表。旧版节点先用 `sudo pd --doctor` 确认状态，再在获准的维护窗口用 `sudo pd --restart hy2` 迁移。此操作会中断 Hysteria2。
+- 仅更新管理脚本会保留现有服务和运行规则。旧版端口转发执行脚本仍需通过“端口转发 → 检查并修复规则”单独迁移。
+
+# v4.2.1
+
+基于 v4.2.0，重点改进管理界面、配置输出和运行检查。
 
 ## 主要变化
 
@@ -37,6 +54,4 @@
 - 以上计数分别对应不同检查，不合并为同一套端到端测试；未重复进行 Snell v6 + ShadowTLS 生产握手验收。
 - Linux 测试临时目录已清理；检查范围内生产代理服务的运行状态和 MainPID 未变化。未安装依赖、修改主机生产防火墙或启停生产代理服务。
 
-## 发布状态
-
-本说明对应 `codex/verification-safety` 开发分支。提交和推送该分支不等于合并到 main 或正式发布；合并、创建 Tag 和发布 Release 仍需用户单独授权。
+v4.2.1 已合入 `main`，对应提交 `416ef89`。

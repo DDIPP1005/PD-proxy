@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/pd-tests-XXXXXX")
+export TMPDIR="$TEST_ROOT"
 TEST_SCRIPT="$ROOT/install.sh"
 # macOS /bin/bash 3.2 不能声明关联数组；测试只触达与注册表无关或已覆写
 # 的函数，因此生成一个仅供加载函数定义的兼容副本。生产脚本仍严格要求 Bash 4+。
@@ -176,6 +177,70 @@ test_extract_zip_binary_cleans_all_paths() {
     if find "$tmp_root" -maxdepth 1 -name 'pd-dir-*' -print -quit | grep -q .; then return 1; fi
 }
 
+test_stage_protocol_binaries() {
+    local root="$TEST_ROOT/stage" proto flavor asset expected target
+    local TMPDIR="$root/tmp" ARCH=arm64
+    mkdir -p "$TMPDIR"
+    printf original > "$root/live"
+    pbin() { echo "$root/live"; }
+    pdir() { echo "$root/installed"; }
+    state_set() { : > "$root/unexpected"; return 1; }
+    systemctl() { : > "$root/unexpected"; return 1; }
+    anytls_backend() { echo "$flavor"; }
+    download_https() {
+        printf '%s\n' "${1##*/}" > "$root/asset"
+        printf '\177ELFraw' > "$2"
+    }
+    stat() { echo 5000001; }
+    extract_zip_binary() { printf '\177ELF%s' "$2" > "$3"; chmod 755 "$3"; }
+    extract_targz_binary() { extract_zip_binary "$@"; }
+    while read -r proto flavor asset expected; do
+        target="$root/$proto-$flavor"
+        stage_protocol_binary "$proto" v6.1.0 "$target" >/dev/null
+        [ "$(cat "$root/asset")" = "$asset" ]
+        [ -x "$target" ]
+        [ "$(cat "$target")" = "$(printf '\177ELF%s' "$expected")" ]
+    done <<'ASSETS'
+snell - snell-server-v6.1.0-linux-aarch64.zip snell-server
+hy2 - hysteria-linux-arm64 raw
+vless - Xray-linux-arm64-v8a.zip xray
+anytls sing-box sing-box-6.1.0-linux-arm64.tar.gz sing-box
+anytls anytls-go anytls_6.1.0_linux_arm64.zip anytls-server
+shadowtls - shadow-tls-aarch64-unknown-linux-musl raw
+ASSETS
+    [ ! -e "$root/installed" ] && [ ! -e "$root/unexpected" ] || return 1
+    [ "$(cat "$root/live")" = original ]
+    [ -z "$(find "$TMPDIR" -mindepth 1 -print -quit)" ]
+}
+
+test_stage_protocol_failure_isolated() {
+    local root="$TEST_ROOT/stage-fail" ARCH=amd64
+    local TMPDIR="$root/tmp"
+    mkdir -p "$TMPDIR"
+    printf original > "$root/live"
+    download_https() { printf invalid > "$2"; }
+    if stage_protocol_binary hy2 v1.0.0 "$root/new" >/dev/null 2>&1; then return 1; fi
+    if stage_protocol_binary shadowtls v1.0.0 "$root/live" >/dev/null 2>&1; then return 1; fi
+    download_https() { return 1; }
+    if stage_protocol_binary snell v6.0.0 "$root/new" >/dev/null 2>&1; then return 1; fi
+    [ ! -e "$root/new" ]
+    [ "$(cat "$root/live")" = original ]
+    [ -z "$(find "$TMPDIR" -mindepth 1 -print -quit)" ]
+}
+
+test_shadowtls_version_detection() {
+    local bin="$TEST_ROOT/shadowtls-version"
+    curl_https() { printf '{"tag_name":"v0.2.25"}\n'; }
+    [ "$(shadowtls_get_version)" = v0.2.25 ]
+    printf '#!/bin/sh\necho "shadow-tls 10.2.123" >&2\n' > "$bin"
+    chmod 755 "$bin"
+    [ "$(shadowtls_installed_version "$bin")" = v10.2.123 ]
+    printf '#!/bin/sh\necho "version unavailable"\n' > "$bin"
+    if shadowtls_installed_version "$bin"; then return 1; fi
+    curl_https() { printf '{"tag_name":"unavailable"}\n'; }
+    if shadowtls_get_version >/dev/null 2>&1; then return 1; fi
+}
+
 test_speedtest_target_ownership_and_atomic_rollback() {
     local root="$TEST_ROOT/speedtest" target="$TEST_ROOT/speedtest/bin/speedtest" rc old_digest
     mkdir -p "$root/bin" "$root/state"
@@ -327,25 +392,128 @@ exit 1
 MOCK
     cat > "$mock/nft" <<'MOCK'
 #!/usr/bin/env bash
-echo 'table inet pd_hy2_hop { chain prerouting { udp dport 30000-30002 redirect to :30000; } }'
+if [ "$*" = "list tables" ]; then echo "table inet pd_hy2_hop"; exit 0; fi
+echo 'table inet pd_hy2_hop { chain prerouting { type nat hook prerouting priority dstnat; policy accept; udp dport 30000-30002 redirect to :30000 comment "PD-proxy:hy2-hop" } }'
 MOCK
     chmod +x "$mock/systemctl" "$mock/nft"
     PATH="$mock:$PATH" verify_hy2_hop 30000 3
     if PATH="$mock:$PATH" verify_hy2_hop 30000 4 >/dev/null 2>&1; then return 1; fi
 }
 
-test_clear_hop_unit_without_nft() {
-    local mock="$TEST_ROOT/mock-clear-hop" unit="$SYSTEMD_DIR/pd-hy2-hop.service"
-    mkdir -p "$mock"
-    cat > "$mock/systemctl" <<'MOCK'
+mock_hy2_hop() {
+    local mock="$TEST_ROOT/hop-$1"
+    mkdir -p "$mock/bin" "$mock/systemd"
+    SYSTEMD_DIR="$mock/systemd"; STATE_FILE="$mock/state"
+    export HOP_DIR="$mock" PATH="$mock/bin:$PATH"
+    printf 'hy2 port=30000 hop=3 hop_owned=1 status=installed\n' > "$STATE_FILE"
+    pdir() { echo "$HOP_DIR"; }
+    pkey() { echo hy2; }
+    pname() { echo Hysteria2; }
+    psvc() { echo hysteria2; }
+    systemctl() { echo "$*" >> "$HOP_DIR/systemctl"; }
+    cat > "$mock/bin/nft" <<'MOCK'
 #!/usr/bin/env bash
-exit 0
+case "$*" in
+    "list tables")
+        [ ! -e "$HOP_DIR/list-error" ] || exit 1
+        if [ -e "$HOP_DIR/table" ]; then echo 'table inet pd_hy2_hop'; fi ;;
+    "list table inet pd_hy2_hop")
+        [ ! -e "$HOP_DIR/table-error" ] || exit 1
+        cat "$HOP_DIR/table" ;;
+    "delete table inet pd_hy2_hop")
+        echo delete >> "$HOP_DIR/writes"
+        [ ! -e "$HOP_DIR/delete-error" ] || exit 1
+        rm "$HOP_DIR/table" ;;
+    "-f -") cat >> "$HOP_DIR/writes" ;;
+    *) exit 1 ;;
+esac
 MOCK
-    chmod +x "$mock/systemctl"
-    printf '[Unit]\nDescription=PD-proxy: test\n' > "$unit"
-    nft() { return 1; }
-    PATH="$mock:/usr/bin:/bin" clear_hy2_hop_rules
+    chmod +x "$mock/bin/nft"
+}
+
+test_hy2_hop_runtime_guard() {
+    mock_hy2_hop generated
+    local helper="$HOP_DIR/hop.sh" unit="$SYSTEMD_DIR/pd-hy2-hop.service" mode
+    setup_hy2_hop_rules 30000 3
+    grep -Fxq "ExecStart=$helper apply" "$unit"
+    grep -Fxq "ExecStop=$helper remove" "$unit"
+    "$helper" apply
+    grep -Fxq 'create table inet pd_hy2_hop' "$HOP_DIR/writes"
+    grep -Fq 'udp dport 30000-30002 redirect to :30000 comment "PD-proxy:hy2-hop"' "$HOP_DIR/writes"
+    : > "$HOP_DIR/writes"
+    cat > "$HOP_DIR/table" <<'EOF'
+table inet pd_hy2_hop {
+    chain prerouting {
+        type nat hook prerouting priority -100; policy accept;
+        udp dport 30000-30002 redirect to :30000 comment "PD-proxy:hy2-hop"
+    }
+}
+EOF
+    "$helper" apply
+    for mode in list-error table-error; do
+        : > "$HOP_DIR/$mode"
+        if "$helper" remove 2>/dev/null; then return 1; fi
+        rm "$HOP_DIR/$mode"
+    done
+    cp "$HOP_DIR/table" "$HOP_DIR/safe"
+    sed '/udp dport/a\
+        tcp dport 12345 accept
+' "$HOP_DIR/safe" > "$HOP_DIR/table"
+    if "$helper" remove 2>/dev/null; then return 1; fi
+    if "$helper" apply 2>/dev/null; then return 1; fi
+    if clear_hy2_hop_rules >/dev/null 2>&1; then return 1; fi
+    [ -e "$unit" ]
+    sed 's/ comment "PD-proxy:hy2-hop"//' "$HOP_DIR/safe" > "$HOP_DIR/table"
+    if "$helper" remove 2>/dev/null; then return 1; fi
+    [ ! -s "$HOP_DIR/writes" ]
+    cp "$HOP_DIR/safe" "$HOP_DIR/table"
+    : > "$HOP_DIR/delete-error"
+    if "$helper" remove 2>/dev/null; then return 1; fi
+    rm "$HOP_DIR/delete-error"
+    "$helper" remove
+    [ ! -e "$HOP_DIR/table" ]
+    clear_hy2_hop_rules
     [ ! -e "$unit" ]
+}
+
+test_hy2_hop_legacy_guard() {
+    mock_hy2_hop legacy
+    local unit="$SYSTEMD_DIR/pd-hy2-hop.service" nft_bin action
+    nft_bin=$(command -v nft)
+    cat > "$unit" <<EOF
+[Unit]
+Description=PD-proxy: Hysteria2 port hopping nft rules
+[Service]
+ExecStart=$nft_bin -f $HOP_DIR/hop.nft
+ExecStop=-$nft_bin delete table inet pd_hy2_hop
+EOF
+    cat > "$HOP_DIR/hop.nft" <<'EOF'
+table inet pd_hy2_hop {
+  chain prerouting {
+    type nat hook prerouting priority dstnat; policy accept;
+    udp dport 30000-30002 redirect to :30000
+  }
+}
+EOF
+    cp "$HOP_DIR/hop.nft" "$HOP_DIR/table"
+    hy2_hop_preflight
+    : > "$HOP_DIR/list-error"
+    if clear_hy2_hop_rules >/dev/null 2>&1; then return 1; fi
+    rm "$HOP_DIR/list-error"
+    echo 'chain foreign { }' >> "$HOP_DIR/table"
+    for action in clear_hy2_hop_rules stop_service start_service restart_service; do
+        if "$action" hy2 >/dev/null 2>&1; then return 1; fi
+    done
+    if setup_hy2_hop_rules 30000 3 >/dev/null 2>&1; then return 1; fi
+    _PD_TXN_DIR="$HOP_DIR/snapshot"; _PD_TXN_PROTO=hy2
+    if transaction_rollback >/dev/null 2>&1; then return 1; fi
+    [ ! -e "$HOP_DIR/systemctl" ]
+    [ ! -e "$HOP_DIR/writes" ]
+    [ -e "$unit" ]
+    cp "$HOP_DIR/hop.nft" "$HOP_DIR/table"
+    setup_hy2_hop_rules 30000 3
+    grep -Fxq 'stop pd-hy2-hop' "$HOP_DIR/systemctl"
+    grep -Fxq "ExecStop=$HOP_DIR/hop.sh remove" "$unit"
 }
 
 test_unowned_firewall_rule_is_untouched() {
@@ -357,42 +525,302 @@ test_unowned_firewall_rule_is_untouched() {
     [ ! -e "$log" ]
 }
 
+setup_upgrade_fixture() {
+    UPGRADE_ROOT="$TEST_ROOT/upgrade-$1"
+    BASE_DIR="$UPGRADE_ROOT/pd"
+    SYSTEMD_DIR="$UPGRADE_ROOT/units"
+    STATE_FILE="$BASE_DIR/state"
+    UPGRADE_LOG="$UPGRADE_ROOT/actions"
+    ARCH=amd64
+    unset PD_SNELL_VERSION PD_SNELL_MODE PD_SNELL_MAJOR PD_STRICT_LATEST
+    PD_OPT_ANYTLS_SINGBOX_VERSION=""
+    mkdir -p "$BASE_DIR" "$SYSTEMD_DIR"
+    : > "$UPGRADE_LOG"
+    pkey() { if [ "$1" = shadowtls ]; then echo snell; else echo "$1"; fi; }
+    pdir() { echo "$UPGRADE_ROOT/$1"; }
+    pbin() { echo "$UPGRADE_ROOT/$1/server"; }
+    pname() { echo "$1"; }
+    pdisk() { echo 1; }
+    psvc() {
+        case "$1" in shadowtls) echo shadowtls-snell ;; hy2) echo hysteria2 ;; vless) echo xray ;; *) echo "$1" ;; esac
+    }
+    local component
+    for component in snell shadowtls hy2 vless anytls; do
+        mkdir -p "$(pdir "$component")"
+        printf old > "$(pbin "$component")"
+        printf 'Description=PD-proxy: fixture\nExecStart=%s\n' "$(pbin "$component")" > "$SYSTEMD_DIR/$(psvc "$component").service"
+    done
+    cat > "$STATE_FILE" <<'EOF'
+snell status=installed version=v6.0.0b1 snell_major=6 shadowtls_enabled=1
+hy2 status=installed version=v1.9.0 hop=0
+vless status=installed version=v1.9.0
+anytls status=installed version=v1.9.0 backend=anytls-go
+EOF
+    manager_latest_version() { echo 4.10.0; }
+    snell_manual_html() { echo '### v6.0.0rc2'; }
+    shadowtls_installed_version() { echo v1.9.0; }
+    shadowtls_get_version() { echo v1.10.0; }
+    hy2_get_version() { echo v1.10.0; }
+    vless_get_version() { echo v1.10.0; }
+    anytls_get_version() { echo v1.10.0; }
+    check_disk() { :; }
+    assert_owned_resources_safe() { :; }
+    hy2_hop_preflight() { :; }
+    stage_protocol_binary() {
+        echo "stage $1 $2" >> "$UPGRADE_LOG"
+        printf new > "$3"
+        chmod 755 "$3"
+    }
+    systemctl() {
+        echo "$*" >> "$UPGRADE_LOG"
+        [ "${3:-}" != pd-hy2-hop ]
+    }
+    verify_running_protocol() {
+        echo "verify $*" >> "$UPGRADE_LOG"
+        [ "${FAIL_VERIFY:-0}" = 0 ]
+    }
+}
+
 test_upgrade_rejects_stale_backup_before_stop() {
-    local dir="$TEST_ROOT/stale-upgrade" log="$TEST_ROOT/stale-systemctl" output rc
-    mkdir -p "$dir"
-    printf old > "$dir/anytls-server"
-    printf stale > "$dir/anytls-server.bak"
-    pkey() { echo anytls; }; pname() { echo AnyTLS; }; psvc() { echo anytls; }
-    pbin() { echo "$dir/anytls-server"; }; pdisk() { echo 1; }
-    check_disk() { :; }; anytls_get_version() { echo v2.0.0; }
-    state_get() { [ "$2" = version ] && echo v1.0.0 || echo ""; }
-    systemctl() { printf '%s\n' "$*" >> "$log"; return 1; }
-    set +e
-    output=$(upgrade_protocol_impl anytls 2>&1)
-    rc=$?
-    set -e
-    [ "$rc" -ne 0 ]
-    grep -q '发现陈旧备份，拒绝升级' <<< "$output"
-    ! grep -q '^stop ' "$log"
-    [ "$(cat "$dir/anytls-server.bak")" = stale ]
+    setup_upgrade_fixture stale
+    printf stale > "$(pbin anytls).bak"
+    if upgrade_protocol anytls >/dev/null 2>&1; then return 1; fi
+    [ ! -s "$UPGRADE_LOG" ]
+    [ "$(cat "$(pbin anytls).bak")" = stale ]
 }
 
 test_upgrade_stops_when_backup_creation_fails() {
-    local dir="$TEST_ROOT/failed-backup" log="$TEST_ROOT/failed-backup-systemctl" output rc
-    mkdir -p "$dir"; printf old > "$dir/anytls-server"
-    pkey() { echo anytls; }; pname() { echo AnyTLS; }; psvc() { echo anytls; }
-    pbin() { echo "$dir/anytls-server"; }; pdisk() { echo 1; }
-    check_disk() { :; }; anytls_get_version() { echo v2.0.0; }
-    state_get() { [ "$2" = version ] && echo v1.0.0 || echo ""; }
-    systemctl() { printf '%s\n' "$*" >> "$log"; return 1; }
+    setup_upgrade_fixture backup
     cp() { return 1; }
-    set +e
-    output=$(upgrade_protocol_impl anytls 2>&1)
-    rc=$?
-    set -e
-    [ "$rc" -ne 0 ]
-    grep -q '创建升级备份失败，已停止' <<< "$output"
-    ! grep -q '^stop ' "$log"
+    if upgrade_protocol anytls > "$UPGRADE_ROOT/result" 2>&1; then return 1; fi
+    grep -q '事务备份失败' "$UPGRADE_ROOT/result"
+    [ "$(cat "$(pbin anytls)")" = old ]
+    [ "$(cat "$UPGRADE_LOG")" = 'stage anytls v1.10.0' ]
+}
+
+test_update_checks_read_only_and_partial_failure() {
+    setup_upgrade_fixture check
+    local output rc=0
+    cp "$STATE_FILE" "$UPGRADE_ROOT/original"
+    output=$(check_updates)
+    grep -Fq 'PD 管理脚本  v4.2.2 → v4.10.0' <<< "$output"
+    grep -Fq 'v6.0.0b1 → v6.0.0rc2  RC' <<< "$output"
+    grep -Fq 'AnyTLS (anytls-go)' <<< "$output"
+    [ "$(grep -c '可更新' <<< "$output")" = 6 ]
+    rm "$SYSTEMD_DIR/shadowtls-snell.service"
+    shadowtls_get_version() { echo unexpected >> "$UPGRADE_LOG"; }
+    snell_manual_html() { echo '### v6.0.0 Beta'; }
+    hy2_get_version() { return 1; }
+    output=$(check_updates) || rc=$?
+    [ "$rc" = 1 ]
+    grep -Fq 'v6.0.0  Beta' <<< "$output"
+    grep -Fq 'shadowtls  未安装' <<< "$output"
+    grep -Fq 'hy2  v1.9.0  版本查询失败' <<< "$output"
+    grep -Fq 'VLESS Reality (Xray)  v1.9.0 → v1.10.0' <<< "$output"
+    snell_manual_html() { echo '### v6.0.0'; }
+    inspect_update snell
+    [ "$UPDATE_CHANNEL" = 发布类型待确认 ]
+    snell_manual_html() { echo '### v6.0.0 Stable'; }
+    inspect_update snell
+    [ "$UPDATE_CHANNEL" = 正式版 ]
+    snell_manual_html() { :; }
+    snell_probe_latest() { echo unexpected >> "$UPGRADE_LOG"; }
+    if inspect_update snell 2>/dev/null; then return 1; fi
+    cmp "$STATE_FILE" "$UPGRADE_ROOT/original"
+    [ "$(find "$BASE_DIR" -type f | wc -l)" -eq 1 ]
+    [ ! -s "$UPGRADE_LOG" ]
+}
+
+test_update_menu_confirmation() {
+    setup_upgrade_fixture confirm
+    manager_latest_version() { echo checked >> "$UPGRADE_ROOT/checks"; echo 4.10.0; }
+    run_write_locked() { echo "$* manager=${PD_EXPECTED_MANAGER_VERSION:-}" >> "$UPGRADE_LOG"; }
+    menu_pause() { :; }
+    ( menu_update_center ) > "$UPGRADE_ROOT/preview" < <(printf '2 3\n3\nn N\n\n4\nB\nH\n7\nQ\n')
+    grep -Fq '当前 v6.0.0b1 → 目标 v6.0.0rc2' "$UPGRADE_ROOT/preview"
+    grep -Fq '只切换 ShadowTLS' "$UPGRADE_ROOT/preview"
+    [ ! -s "$UPGRADE_LOG" ]
+    [ "$(cat "$UPGRADE_ROOT/checks")" = checked ]
+    ( menu_update_center ) >/dev/null < <(printf '4\ny\nQ\n')
+    grep -Fq 'upgrade_protocol shadowtls v1.9.0|v1.10.0|正式版|shadowtls' "$UPGRADE_LOG"
+    ( menu_update_center ) >/dev/null < <(printf '2\ny\n')
+    grep -Fxq 'self_install manager=4.10.0' "$UPGRADE_LOG"
+    [ "$(wc -l < "$UPGRADE_LOG")" -eq 2 ]
+}
+
+test_update_cli_entry_points() {
+    local dir="$TEST_ROOT/update-cli" script="$TEST_ROOT/update-cli/entry.sh" output rc
+    mkdir -p "$dir/bin" "$dir/pd"
+    export PD_BASE_DIR="$dir/pd" PD_STATE_FILE="$dir/pd/state" PD_INSTALLED_BIN="$dir/bin/pd"
+    export PD_SYSTEMD_DIR="$dir/units" PD_LOCK_FILE="$dir/lock" PD_TEST_MODE=0
+    unset PD_SCRIPT_URL PD_SCRIPT_SHA256 PD_STRICT_CHECKSUM PD_UPDATE PD_EXPECTED_MANAGER_VERSION
+    # 在 CLI 和它重新加载的写进程中都隔离系统命令，保留真实参数解析、版本校验与脚本替换。
+    cat > "$dir/mocks" <<'MOCK'
+check_root() { :; }
+detect_os() { :; }
+write_lock_acquire() { echo lock >> "$BASE_DIR/actions"; }
+write_lock_release() { :; }
+systemctl() { echo unexpected >> "$BASE_DIR/actions"; return 1; }
+get_ip() { echo unexpected >> "$BASE_DIR/actions"; return 1; }
+curl_https() { sed 's/^VERSION=.*/VERSION="4.10.0"/' "$BASE_DIR/install.sh" > "${!#}"; }
+pname() { echo "$1"; }
+pkey() { echo "$1"; }
+upgrade_protocol() { printf 'upgrade %s\n' "$1" >> "$BASE_DIR/actions"; }
+MOCK
+    awk -v mocks="$dir/mocks" '
+        /^# 注册协议表/ { while ((getline line < mocks) > 0) print line; close(mocks); injected=1 }
+        { print }
+        END { if (!injected) exit 1 }
+    ' "$TEST_SCRIPT" > "$script"
+    chmod +x "$script"
+    cp "$ROOT/install.sh" "$PD_BASE_DIR/install.sh"
+    [ "$("$script" --version)" = "PD-proxy v$VERSION" ]
+    output=$("$script" --help)
+    grep -Fq -- '--check-update' <<< "$output"
+    grep -Fq 'shadowtls' <<< "$output"
+    output=$("$script" --check-update)
+    grep -Fq 'sudo pd --update' <<< "$output"
+    [ "$(grep -c '未安装' <<< "$output")" = 5 ]
+    rc=0
+    "$script" --check-update extra >/dev/null 2>&1 || rc=$?
+    [ "$rc" = 2 ]
+    [ ! -e "$PD_BASE_DIR/actions" ] && [ ! -e "$PD_STATE_FILE" ] || return 1
+    "$script" --update >/dev/null
+    [ "$(script_file_version "$PD_INSTALLED_BIN")" = 4.10.0 ]
+    grep -Fq " manager $VERSION 4.10.0" "$PD_BASE_DIR/update-history"
+    "$script" --upgrade shadowtls
+    "$script" --upgrade xray
+    [ "$(cat "$PD_BASE_DIR/actions")" = $'lock\nlock\nupgrade shadowtls\nlock\nupgrade vless' ]
+}
+
+test_upgrade_unchanged_or_changed_offer() {
+    setup_upgrade_fixture skip
+    snell_manual_html() { echo '### v6.0.0b1'; }
+    upgrade_protocol snell >/dev/null
+    if upgrade_protocol anytls 'v1.9.0|v1.10.1|正式版|AnyTLS (anytls-go)' >/dev/null 2>&1; then return 1; fi
+    hy2_get_version() { echo v1.8.0; }
+    if upgrade_protocol hy2 >/dev/null 2>&1; then return 1; fi
+    stage_protocol_binary() { return 1; }
+    if upgrade_protocol vless >/dev/null 2>&1; then return 1; fi
+    [ ! -s "$UPGRADE_LOG" ]
+    [ ! -e "$BASE_DIR/update-history" ]
+    [ "$(update_version_order v6.0.0rc2 v6.0.0)" = newer ]
+    [ "$(update_version_order v6.0.0rc2 v6.0.0b7)" = older ]
+    [ "$(update_version_order v1.2.3-rc.2 v1.2.3-rc.1)" = older ]
+    [ "$(update_version_order v1.2.3-beta.2 v1.2.3-beta.10)" = newer ]
+    [ "$(update_version_order v1.2.3-rc.2 v1.2.3rc2)" = same ]
+    [ "$(update_version_order v1.0.0 1.0.0)" = same ]
+    if update_version_order v1.0.0 invalid >/dev/null; then return 1; fi
+}
+
+test_upgrade_protocol_isolation() {
+    local component svc
+    for component in hy2 vless anytls; do
+        setup_upgrade_fixture "success-$component"
+        svc=$(psvc "$component")
+        upgrade_protocol "$component" > "$UPGRADE_ROOT/output"
+        [ "$(head -n 1 "$UPGRADE_LOG")" = "stage $component v1.10.0" ]
+        grep -Fxq "stop $svc" "$UPGRADE_LOG"
+        grep -Fxq "start $svc" "$UPGRADE_LOG"
+        if grep -Eq 'snell|shadowtls' "$UPGRADE_LOG"; then return 1; fi
+        [ "$(cat "$(pbin "$component")")" = new ]
+        [ "$(state_get "$component" version)" = v1.10.0 ]
+        grep -q " $component 1.9.0 1.10.0$" "$BASE_DIR/update-history"
+    done
+}
+
+test_upgrade_rollback_isolated() {
+    local component rc
+    for component in hy2 vless anytls shadowtls snell; do
+        setup_upgrade_fixture "rollback-$component"
+        cp "$STATE_FILE" "$UPGRADE_ROOT/original"
+        set +e
+        ( set -e; FAIL_VERIFY=1 upgrade_protocol "$component" ) > "$UPGRADE_ROOT/output" 2>&1
+        rc=$?
+        set -e
+        [ "$rc" -ne 0 ]
+        grep -q '已恢复事务前状态' "$UPGRADE_ROOT/output"
+        [ "$(cat "$(pbin "$component")")" = old ]
+        cmp "$STATE_FILE" "$UPGRADE_ROOT/original"
+        [ ! -e "$BASE_DIR/update-history" ]
+        case "$component" in
+            snell) grep -Fxq 'start shadowtls-snell' "$UPGRADE_LOG" ;;
+            shadowtls) if grep -Eq '^(start|stop|restart|enable|disable) snell$' "$UPGRADE_LOG"; then return 1; fi ;;
+            *) if grep -Eq 'snell|shadowtls' "$UPGRADE_LOG"; then return 1; fi ;;
+        esac
+    done
+}
+
+test_shadowtls_upgrades_independently() {
+    setup_upgrade_fixture shadow
+    cp "$STATE_FILE" "$UPGRADE_ROOT/original"
+    upgrade_protocol shadowtls >/dev/null
+    cmp "$STATE_FILE" "$UPGRADE_ROOT/original"
+    grep -Fxq 'verify snell verify_only' "$UPGRADE_LOG"
+    if grep -Eq '^(start|stop|restart|enable|disable) snell$' "$UPGRADE_LOG"; then return 1; fi
+    [ "$(cat "$(pbin snell)")" = old ]
+    [ "$(cat "$(pbin shadowtls)")" = new ]
+    setup_upgrade_fixture snell
+    upgrade_protocol snell >/dev/null
+    grep -Fxq 'start shadowtls-snell' "$UPGRADE_LOG"
+    [ "$(cat "$(pbin shadowtls)")" = old ]
+    [ "$(state_get snell version)" = v6.0.0rc2 ]
+    [ "$(state_get snell snell_major)" = 6 ]
+    [ "$(state_get snell shadowtls_enabled)" = 1 ]
+}
+
+test_shadowtls_preflight_and_reconfigure() {
+    setup_upgrade_fixture shadow_preflight
+    local unit="$SYSTEMD_DIR/shadowtls-snell.service"
+    echo "ExecStart=/unowned/server" >> "$unit"
+    if inspect_update shadowtls; then return 1; fi
+    printf 'Description=PD-proxy: fixture\nExecStart=%s\n' "$(pbin shadowtls)" > "$unit"
+    systemctl() { echo "$*" >> "$UPGRADE_LOG"; return 1; }
+    if upgrade_protocol shadowtls >/dev/null 2>&1; then return 1; fi
+    grep -Fxq 'is-active --quiet snell' "$UPGRADE_LOG"
+    if grep -Eq '^(stop|start|restart) ' "$UPGRADE_LOG"; then return 1; fi
+    [ "$(cat "$(pbin shadowtls)")" = old ]
+    chmod 755 "$(pbin shadowtls)"
+    systemctl() { :; }
+    write_shadowtls_unit() { [ "$6" = "$(pbin shadowtls)" ]; }
+    install_shadowtls() { echo unexpected >> "$UPGRADE_LOG"; return 1; }
+    rand_pass() { echo fixture; }
+    snell_shadowtls_configure 443 53000 >/dev/null
+    if grep -q unexpected "$UPGRADE_LOG"; then return 1; fi
+}
+
+test_repeat_install_preserves_mode() {
+    setup_upgrade_fixture repeat
+    snell_disable_shadowtls() { echo disable >> "$UPGRADE_LOG"; }
+    snell_enable_shadowtls() { echo enable >> "$UPGRADE_LOG"; }
+    upgrade_protocol() { echo upgrade >> "$UPGRADE_LOG"; }
+    PD_OPT_SNELL_MODE=standard
+    install_protocol snell >/dev/null
+    install_protocol hy2 >/dev/null
+    unset PD_ANYTLS_BACKEND
+    install_protocol anytls >/dev/null
+    [ ! -s "$UPGRADE_LOG" ]
+    PD_SNELL_MODE=standard install_protocol snell >/dev/null
+    [ "$(cat "$UPGRADE_LOG")" = disable ]
+    rm "$SYSTEMD_DIR/shadowtls-snell.service"
+    PD_SNELL_MODE=shadowtls install_protocol snell >/dev/null
+    grep -Fxq enable "$UPGRADE_LOG"
+}
+
+test_update_history_bounds_and_ownership() {
+    setup_upgrade_fixture history
+    local file="$BASE_DIR/update-history" i
+    echo foreign > "$file"
+    record_update hy2 v1.0.0 v1.0.1 >/dev/null
+    [ "$(cat "$file")" = foreign ]
+    rm "$file"
+    { echo '# PD-proxy update history'; for ((i=0; i<50; i++)); do
+        echo "2026-01-01T00:00:00Z snell 6.0.$i 6.0.$((i+1))"
+    done; } > "$file"
+    record_update hy2 v1.0.0 v1.0.1
+    [ "$(wc -l < "$file")" -eq 51 ]
+    show_update_history 1 | grep -Fq 'hy2  v1.0.0 → v1.0.1'
+    [ "$(show_update_history | wc -l)" -eq 50 ]
 }
 
 test_unknown_resource_protection() {
@@ -1077,6 +1505,7 @@ test_start_service_failure_paths() {
     }
     conf_value() { echo 127.0.0.1:53000; }
     systemctl() { [ "${1:-}" = start ]; }
+    hy2_hop_preflight() { :; }
     setup_hy2_hop_rules() { printf 'setup\n' >> "$calls"; [ "$TEST_SETUP_FAIL" -eq 0 ]; }
     verify_hy2_hop() { printf 'hop\n' >> "$calls"; [ "$TEST_HOP_FAIL" -eq 0 ]; }
     verify_port() { printf 'port %s %s %s\n' "$1" "$2" "$3" >> "$calls"; [ "$TEST_PORT_FAIL" -eq 0 ]; }
@@ -1128,6 +1557,7 @@ test_restart_service_failure_paths() {
     }
     conf_value() { echo 127.0.0.1:53000; }
     systemctl() { [ "${1:-}" = restart ]; }
+    hy2_hop_preflight() { :; }
     setup_hy2_hop_rules() { printf 'setup\n' >> "$calls"; [ "$TEST_SETUP_FAIL" -eq 0 ]; }
     verify_hy2_hop() { printf 'hop\n' >> "$calls"; [ "$TEST_HOP_FAIL" -eq 0 ]; }
     verify_port() { return 0; }
@@ -1181,6 +1611,76 @@ test_custom_update_requires_sha256() {
     curl_https() { : > "$called"; }
     if fetch_self_update "$f" >/dev/null 2>&1; then return 1; fi
     [ ! -e "$called" ]
+}
+
+setup_manager_update() {
+    BASE_DIR="$TEST_ROOT/manager-$1"
+    INSTALLED_BIN="$TEST_ROOT/bin/pd-$1"
+    STATE_FILE="$BASE_DIR/state"
+    TMPDIR="$TEST_ROOT/manager-tmp-$1"
+    manager_mock_file="$TEST_ROOT/manager-remote-$1"
+    mkdir -p "$TMPDIR"
+    SCRIPT_URL="$DEFAULT_SCRIPT_URL"
+    unset PD_STRICT_CHECKSUM PD_SCRIPT_SHA256 PD_EXPECTED_MANAGER_VERSION
+    curl_https() { cp "$manager_mock_file" "${!#}"; }
+    systemctl() { : > "$BASE_DIR/service-called"; return 1; }
+    record_update() { printf '%s\n' "$*" >> "$BASE_DIR/history"; }
+    manager_mock_version() {
+        sed "s/^VERSION=.*/VERSION=\"$1\"/" "$ROOT/install.sh" > "$manager_mock_file"
+    }
+}
+
+test_manager_check_is_read_only() {
+    setup_manager_update check
+    manager_mock_version 4.10.1
+    [ "$(manager_latest_version)" = 4.10.1 ]
+    [ ! -e "$BASE_DIR" ] && [ ! -L "$INSTALLED_BIN" ] || return 1
+    PD_SCRIPT_SHA256=$(printf '%064d' 0)
+    if manager_latest_version >/dev/null 2>&1; then return 1; fi
+    [ -z "$(find "$TMPDIR" -mindepth 1 -print -quit)" ]
+}
+
+test_manager_update_rejects_invalid_files() {
+    setup_manager_update invalid
+    mkdir -p "$BASE_DIR"
+    manager_mock_version 4.2.1
+    cp "$manager_mock_file" "$BASE_DIR/install.sh"
+    local scenario
+    for scenario in empty missing malformed duplicate foreign truncated syntax downgrade changed; do
+        case "$scenario" in
+            empty) : > "$manager_mock_file" ;;
+            missing) sed '/^VERSION=/d' "$ROOT/install.sh" > "$manager_mock_file" ;;
+            malformed) manager_mock_version 4.3..9 ;;
+            duplicate) manager_mock_version 4.2.9; echo 'VERSION="4.2.9"' >> "$manager_mock_file" ;;
+            foreign) printf '%s\n' '#!/bin/bash' 'VERSION="4.2.9"' 'exit 0' > "$manager_mock_file" ;;
+            truncated) sed '/^menu_main$/d' "$ROOT/install.sh" > "$manager_mock_file" ;;
+            syntax) manager_mock_version 4.2.9; echo 'if' >> "$manager_mock_file" ;;
+            downgrade) manager_mock_version 4.1.9 ;;
+            changed) manager_mock_version 4.2.9; PD_EXPECTED_MANAGER_VERSION=4.2.8 ;;
+        esac
+        if PD_UPDATE=1 self_install >/dev/null 2>&1; then return 1; fi
+        [ "$(script_file_version "$BASE_DIR/install.sh")" = 4.2.1 ] || return 1
+    done
+    [ ! -L "$INSTALLED_BIN" ] && [ ! -e "$BASE_DIR/history" ] && [ ! -e "$BASE_DIR/service-called" ]
+}
+
+test_manager_update_rechecks_installed_version() {
+    setup_manager_update success
+    mkdir -p "$BASE_DIR"
+    manager_mock_version 4.2.1
+    cp "$manager_mock_file" "$BASE_DIR/install.sh"
+    manager_mock_version 4.10.1
+    PD_EXPECTED_MANAGER_VERSION=4.10.1 PD_UPDATE=1 self_install >/dev/null
+    [ "$(readlink "$INSTALLED_BIN")" = "$BASE_DIR/install.sh" ]
+    [ -x "$INSTALLED_BIN" ]
+    cmp "$BASE_DIR/install.sh" "$manager_mock_file"
+    echo '# keep installed file' >> "$BASE_DIR/install.sh"
+    PD_UPDATE=1 self_install >/dev/null
+    manager_mock_version 4.9.9
+    if PD_UPDATE=1 self_install >/dev/null 2>&1; then return 1; fi
+    grep -q '^# keep installed file$' "$BASE_DIR/install.sh"
+    [ "$(cat "$BASE_DIR/history")" = 'manager 4.2.1 4.10.1' ]
+    [ ! -e "$BASE_DIR/service-called" ]
 }
 
 test_sensitive_units_are_mode_600_and_sandboxed() {
@@ -1730,10 +2230,11 @@ test_forward_return_keeps_main_menu_alive() {
     local marker="$TEST_ROOT/main-menu-update"
     show_status() { :; }
     forward_show_rules() { :; }
+    menu_update_center() { echo center >> "$marker"; }
     run_write_locked() { printf '%s\n' "$1" >> "$marker"; }
     # Return from forwarding, then select update; EOF/Q must not affect services.
     ( menu_main ) >/dev/null < <(printf '3\nB\n5\nQ\n')
-    [ "$(cat "$marker")" = self_install ]
+    [ "$(cat "$marker")" = center ]
 }
 
 run_test "returning from forwarding keeps the main menu available" test_forward_return_keeps_main_menu_alive
@@ -1765,15 +2266,29 @@ run_test "no ERR rollback trap is installed" test_no_err_rollback_trap
 run_test "mktemp tracking remains in the caller shell" test_mktemp_tracking
 run_test "transaction subshell tempfiles are scoped and cleaned" test_transaction_tmpfiles_are_scoped_and_cleaned
 run_test "zip extraction cleans temp directories on every path" test_extract_zip_binary_cleans_all_paths
+run_test "all upgrade candidates are staged separately using the correct assets" test_stage_protocol_binaries
+run_test "failed staging cleans partial files and preserves existing binaries" test_stage_protocol_failure_isolated
+run_test "ShadowTLS versions are read from the existing binary and release tag" test_shadowtls_version_detection
 run_test "speedtest install protects ownership and rolls back atomically" test_speedtest_target_ownership_and_atomic_rollback
 run_test "systemd dollar credentials round-trip literally" test_systemd_dollar_credentials_round_trip
 run_test "multiline installed ports are matched exactly and rechecked" test_multiline_port_matching_and_recheck
 run_test "verify_port enforces the requested transport" test_transport_specific_verification
 run_test "ShadowTLS layers and HY2 hop are strictly verified" test_layered_transport_verification
-run_test "HY2 hop unit is removed even when nft is unavailable" test_clear_hop_unit_without_nft
+run_test "HY2 guarded systemd helper rejects foreign nft rules and query failures" test_hy2_hop_runtime_guard
+run_test "HY2 legacy units are checked before direct and implicit stops" test_hy2_hop_legacy_guard
 run_test "unowned firewall rules are never deleted" test_unowned_firewall_rule_is_untouched
 run_test "stale upgrade backups are rejected before service stop" test_upgrade_rejects_stale_backup_before_stop
 run_test "backup creation failure stops upgrade before service stop" test_upgrade_stops_when_backup_creation_fails
+run_test "update center reads all versions and isolates unavailable sources" test_update_checks_read_only_and_partial_failure
+run_test "menu requires confirmation and forwards only the selected offer" test_update_menu_confirmation
+run_test "real update CLI and fresh write worker dispatch only the selected component" test_update_cli_entry_points
+run_test "unchanged, older, failed and stale offers never stop services" test_upgrade_unchanged_or_changed_offer
+run_test "HY2, Xray and AnyTLS upgrades never touch Snell or ShadowTLS" test_upgrade_protocol_isolation
+run_test "verification failure restores each component without unrelated restarts" test_upgrade_rollback_isolated
+run_test "Snell and ShadowTLS upgrade their binaries independently" test_shadowtls_upgrades_independently
+run_test "ShadowTLS refuses mismatched units and stopped Snell, and reuses installed binary" test_shadowtls_preflight_and_reconfigure
+run_test "repeat install preserves versions and requires explicit mode changes" test_repeat_install_preserves_mode
+run_test "history is bounded and preserves unowned files" test_update_history_bounds_and_ownership
 run_test "foreign same-name resources are preserved" test_unknown_resource_protection
 run_test "atomic state writer rejects symlinks" test_state_symlink_rejected
 run_test "write lock rejects symlink paths" test_lock_symlink_rejected
@@ -1806,6 +2321,9 @@ run_test "restart verification failures never report a restarted service" test_r
 run_test "strict checksum mode rejects unavailable digests" test_checksum_strict_mode_rejects_missing_digest
 run_test "archive traversal paths are rejected" test_archive_traversal_is_rejected
 run_test "custom update URLs require a pinned SHA-256" test_custom_update_requires_sha256
+run_test "manager checks verify content and leave no persistent files" test_manager_check_is_read_only
+run_test "manager rejects incomplete, invalid, downgraded and changed downloads" test_manager_update_rejects_invalid_files
+run_test "manager updates only to a newer version and never touches services" test_manager_update_rechecks_installed_version
 run_test "argv credential units are private and sandboxed" test_sensitive_units_are_mode_600_and_sandboxed
 run_test "unsupported BBR returns nonzero" test_bbr_unsupported_is_nonzero
 run_test "MSS rules carry an explicit ownership marker" test_mss_rule_has_ownership_marker

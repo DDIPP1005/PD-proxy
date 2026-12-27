@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-# PD-proxy — 多协议代理一键部署脚本 v4.2.1
+# PD-proxy — 多协议代理一键部署脚本 v4.2.2
 # 协议: Snell v4/v5/v6（ShadowTLS 可选）| Hysteria2 | VLESS Reality | AnyTLS
 # 仓库: https://github.com/DDIPP1005/PD-proxy
 # ============================================================
@@ -13,7 +13,7 @@ umask 077
 # bash 4.0+ 必需（关联数组）
 [ "${BASH_VERSINFO[0]:-0}" -ge 4 ] || { echo "需要 Bash 4.0+（Debian/Ubuntu 默认满足；macOS /bin/bash 3.2 不支持），当前: ${BASH_VERSION:-unknown}" >&2; exit 1; }
 
-VERSION="4.2.1"
+VERSION="4.2.2"
 DEFAULT_SCRIPT_URL="https://raw.githubusercontent.com/DDIPP1005/PD-proxy/main/install.sh"
 SCRIPT_URL="${PD_SCRIPT_URL:-$DEFAULT_SCRIPT_URL}"
 _PD_SCRIPT_SOURCE="${BASH_SOURCE[0]}"
@@ -38,18 +38,25 @@ PD-proxy v${VERSION} — 多协议代理一键部署
 用法:
   pd                      交互菜单
   pd --install    <协议>   安装  pd --uninstall <协议> 卸载
-  pd --upgrade    <协议>   升级  pd --restart   <协议> 重启
+  pd --check-update        只检查管理脚本与已安装组件的版本
+  pd --upgrade    <组件>   只升级选定服务端（含独立的 shadowtls）
+  pd --restart    <协议>   重启
   pd --stop/start <协议>   停止/启动
   pd --log        <协议>   日志  pd --config    <协议> 配置
   pd --config-all          全部配置  pd --export   导出
   pd --status              状态  pd --show      详情
   pd --doctor [--json]     只读诊断（不代表真实客户端验收）
   pd --bbr                 开启BBR  pd --bbrv3     BBRv3内核
-  pd --update              更新管理脚本    pd --remove-all [--yes]  卸载全部
+  pd --update              只更新管理脚本，代理服务继续运行
+  pd --remove-all [--yes]  卸载全部
   pd --self-test          只读静态自检（上线前建议运行）
   交互菜单 → 端口转发     IPv4 单端口 TCP / UDP / TCP+UDP
+  交互菜单 → 更新中心     查看版本、确认升级、查看更新历史
 
 协议: snell (Snell v4/v5/v6；ShadowTLS 可选且可后续启用/关闭) | hy2 | vless | anytls
+升级组件: snell | shadowtls | hy2 | vless | anytls
+Snell 仅在当前大版本内升级，v6 允许 Beta/RC。服务端升级可能中断连接。
+重复安装默认保留现有配置和版本。切换 ShadowTLS 请用 Snell 管理菜单。
 
 增强选项(环境变量):
   PD_SNELL_MAJOR=4|5|6  PD_SNELL_MODE=shadowtls  PD_SNELL_TLS_VERSION=v3
@@ -221,7 +228,11 @@ validate_https_url() {
 }
 
 curl_https() {
-    command curl --proto '=https' --proto-redir '=https' "$@"
+    if [ "${_PD_VERSION_QUERY:-0}" = 1 ]; then
+        command curl -q --proto '=https' --proto-redir '=https' "$@" --retry 0 --connect-timeout 3 --max-time 10
+    else
+        command curl --proto '=https' --proto-redir '=https' "$@"
+    fi
 }
 
 verify_expected_sha256() {
@@ -920,13 +931,14 @@ snell_manual_fail_msg() {
     echo "Snell ${major} 可用版本检测失败，请检查网络或手动指定: PD_SNELL_VERSION=v${major}.x.x"
 }
 
-snell_version_sort() {
+version_sort_keys() {
     awk '
         {
             original=$0; value=$0; sub(/^v/, "", value)
             split(value, part, ".")
-            patch=part[3]; suffix=""; patch_num=patch+0
+            patch=part[3] part[4]; suffix=""; patch_num=patch+0
             sub(/^[0-9]+/, "", patch); suffix=patch
+            sub(/^-/, "", suffix); sub(/^beta/, "b", suffix); sub(/\./, "", suffix)
             channel=0; prerelease=0
             if (suffix == "") {
                 channel=3
@@ -934,12 +946,28 @@ snell_version_sort() {
                 channel=2
             } else if (suffix ~ /^rc[0-9]+$/) {
                 channel=2; sub(/^rc/, "", suffix); prerelease=suffix+0
-            } else if (suffix ~ /^b[0-9]+$/) {
+            } else if (suffix ~ /^b[0-9]*$/) {
                 channel=1; sub(/^b/, "", suffix); prerelease=suffix+0
             }
-            printf "%09d %09d %09d %d %09d %s\n", part[1]+0, part[2]+0, patch_num, channel, prerelease, original
+            printf "v%09d%09d%09d%d%09d %s\n", part[1]+0, part[2]+0, patch_num, channel, prerelease, original
         }
-    ' | sort -k1,1nr -k2,2nr -k3,3nr -k4,4nr -k5,5nr | awk '{print $6}'
+    '
+}
+
+snell_version_sort() {
+    version_sort_keys | LC_ALL=C sort -k1,1r | awk '{print $2}'
+}
+
+valid_update_version() {
+    [[ "$1" =~ ^v?[0-9]{1,8}\.[0-9]{1,8}\.[0-9]{1,8}(-?(b|beta|rc)(\.?[0-9]{1,8})?)?$ ]]
+}
+
+update_version_order() {
+    valid_update_version "$1" && valid_update_version "$2" || return 1
+    printf '%s\n' "$1" "$2" | version_sort_keys | awk '
+        NR == 1 { installed=$1 }
+        NR == 2 { print ($1 == installed ? "same" : ($1 > installed ? "newer" : "older")) }
+    '
 }
 
 require_version() {
@@ -947,25 +975,20 @@ require_version() {
     [ -n "$ver" ] || die "$label 版本为空，已停止安装，避免下载错误 URL"
 }
 
-version_to_num() {
-    local v="${1#v}" a=0 b=0 c=0
-    IFS=. read -r a b c <<< "$v"
-    [[ "$a" =~ ^[0-9]+$ ]] || a=0
-    [[ "$b" =~ ^[0-9]+$ ]] || b=0
-    [[ "$c" =~ ^[0-9]+$ ]] || c=0
-    printf '%d%03d%03d\n' "$a" "$b" "$c"
-}
-
 script_file_version() {
-    local file="$1"
-    sed -n 's/^VERSION="\([0-9][0-9.]*\)".*/\1/p' "$file" 2>/dev/null | head -1
-}
-
-downloaded_script_is_older() {
-    local file="$1" remote_ver
-    remote_ver=$(script_file_version "$file")
-    [ -n "$remote_ver" ] || return 1
-    [ "$(version_to_num "$remote_ver")" -lt "$(version_to_num "$VERSION")" ]
+    # 只解析唯一的静态版本声明，绝不 source 或执行下载的脚本。
+    awk -F '"' '
+        /^VERSION=/ {
+            if (++count != 1 || $0 !~ /^VERSION="[0-9]+\.[0-9]+\.[0-9]+"[[:space:]]*$/) exit 1
+            split($2, parts, /\./)
+            for (i=1; i<=3; i++) if (length(parts[i]) > 8 || parts[i] ~ /^0[0-9]/) exit 1
+            version=$2
+        }
+        END {
+            if (count != 1 || version == "") exit 1
+            print version
+        }
+    ' "$1" 2>/dev/null
 }
 
 state_field_from_line() {
@@ -1163,6 +1186,7 @@ verify_and_record_listen_families() {
         dual) [ "$got4" = 1 ] && [ "$got6" = 1 ] || { err "服务未实际提供双栈监听（IPv4=$got4 IPv6=${got6}）"; return 1; } ;;
         auto) [ "$got4" = 1 ] || [ "$got6" = 1 ] || return 1 ;;
     esac
+    [ "${5:-}" != verify_only ] || return 0
     [ "$got4" = 1 ] || got4=0
     [ "$got6" = 1 ] || got6=0
     state_set "$key" listen_ipv4 "$got4" || return 1
@@ -1209,6 +1233,7 @@ menu_choice() {
         IFS= read -r reply || { _PD_MENU_CANCELLED=1; return 2; }
         reply="${reply:-$fallback}"
         case "$reply" in q|Q) info "已退出"; exit 0 ;; b) reply=B ;; esac
+        case "$reply" in *[[:space:]]*) reply="" ;; esac
         case " $allowed " in
             *" $reply "*)
                 [ "$reply" != B ] || { _PD_MENU_CANCELLED=1; return 2; }
@@ -1336,29 +1361,112 @@ validate_hy2_hop() {
     [ "$PD_OPT_HY2_HOP" -le 1000 ] || die "PD_HY2_HOP 最多 1000，避免防火墙规则过重"
 }
 
-setup_hy2_hop_rules() {
-    local base_port="$1" hop_count="$2"
-    [ "$hop_count" -ge 3 ] 2>/dev/null || return 0
-    command -v nft >/dev/null 2>&1 || die "缺少 nft，无法配置 HY2 端口跳跃"
-    local last_port=$((base_port + hop_count - 1))
-    local nft_bin
-    nft_bin=$(command -v nft)
-    if nft list table inet pd_hy2_hop >/dev/null 2>&1; then
-        if ! unit_is_pd_owned "$SYSTEMD_DIR/pd-hy2-hop.service"; then
-            die "nft table inet pd_hy2_hop 已存在且所有权未知"
+# Match the entire table, not just the presence of one expected redirect.
+# Used by both the manager and the standalone systemd helper.
+hy2_hop_inspect() {
+    local port="$1" count="$2" mode="${3:-owned}" tables listing expected
+    _HY2_HOP_PRESENT=0
+    [[ "$port" =~ ^[1-9][0-9]{0,4}$ && "$count" =~ ^[1-9][0-9]{0,3}$ ]] || return 1
+    (( count >= 3 && count <= 1000 && port + count - 1 <= 65535 )) || return 1
+    tables=$(nft list tables 2>/dev/null) || return 1
+    if ! grep -Fxq 'table inet pd_hy2_hop' <<< "$tables"; then return 0; fi
+    [ "$mode" != absent ] || return 1
+    listing=$(nft list table inet pd_hy2_hop 2>/dev/null) || return 1
+    listing=$(awk 'NF { $1=$1; printf "%s%s", sep, $0; sep=" " }' <<< "$listing") || return 1
+    listing=${listing/priority -100;/priority dstnat;}
+    expected="table inet pd_hy2_hop { chain prerouting { type nat hook prerouting priority dstnat; policy accept; udp dport ${port}-$((port + count - 1)) redirect to :${port}"
+    [ "$mode" = legacy ] || expected+=' comment "PD-proxy:hy2-hop"'
+    [ "$listing" = "$expected } }" ] || return 1
+    _HY2_HOP_PRESENT=1
+}
+
+hy2_hop_runtime() {
+    local action="$1" port="$2" count="$3"
+    hy2_hop_inspect "$port" "$count" || {
+        echo 'HY2 跳跃规则查询失败或整表与 PD 记录不符，拒绝修改' >&2
+        return 1
+    }
+    case "$action" in
+        remove)
+            [ "$_HY2_HOP_PRESENT" = 0 ] || nft delete table inet pd_hy2_hop ;;
+        apply)
+            [ "$_HY2_HOP_PRESENT" = 0 ] || return 0
+            # Exclusive creation prevents merging into a newly appeared foreign table.
+            nft -f - <<EOF
+create table inet pd_hy2_hop
+add chain inet pd_hy2_hop prerouting { type nat hook prerouting priority dstnat; policy accept; }
+add rule inet pd_hy2_hop prerouting udp dport ${port}-$((port + count - 1)) redirect to :${port} comment "PD-proxy:hy2-hop"
+EOF
+            ;;
+        *) return 2 ;;
+    esac
+}
+
+# The old PartOf unit deletes the table on stop, including implicit stops
+# caused by restarting hysteria2. Check it before issuing any systemctl action.
+hy2_hop_preflight() {
+    local unit="$SYSTEMD_DIR/pd-hy2-hop.service" dir port count commands nft_bin mode=absent
+    count=$(state_get hy2 hop) || return 1
+    if [ ! -e "$unit" ] && [ ! -L "$unit" ]; then
+        assert_unit_name_available pd-hy2-hop || return 1
+        [ "${count:-0}" -ge 3 ] 2>/dev/null || return 0
+    else
+        unit_is_pd_owned "$unit" && [ "$(state_get hy2 hop_owned)" = 1 ] \
+            || { err "HY2 跳跃服务所有权无法确认"; return 1; }
+        dir=$(pdir hy2)
+        [ -d "$dir" ] && [ ! -L "$dir" ] || { err "HY2 跳跃目录不可用"; return 1; }
+        commands=$(grep -E '^[[:space:]]*Exec[A-Za-z]+[[:space:]]*=' "$unit") || return 1
+        nft_bin=$(command -v nft) || { err "无法检查 HY2 跳跃表，缺少 nft"; return 1; }
+        if [ "$commands" = "ExecStart=$dir/hop.sh apply"$'\n'"ExecStop=$dir/hop.sh remove" ]; then
+            mode=owned
+            [ -f "$dir/hop.sh" ] && [ ! -L "$dir/hop.sh" ] \
+                && grep -Fxq '# PD-proxy:hy2-hop' "$dir/hop.sh" || { err "HY2 跳跃执行脚本所有权未知"; return 1; }
+        elif [ "$commands" = "ExecStart=$nft_bin -f $dir/hop.nft"$'\n'"ExecStop=-$nft_bin delete table inet pd_hy2_hop" ]; then
+            mode=legacy
+        else
+            err "HY2 跳跃服务执行方式未知，拒绝修改"
+            return 1
         fi
-        nft delete table inet pd_hy2_hop || die "无法替换本脚本的旧 HY2 hop table"
     fi
-    mkdir -p "$(pdir hy2)"
-    atomic_write_file "$(pdir hy2)/hop.nft" 600 <<EOF || return 1
-table inet pd_hy2_hop {
+    port=$(state_get hy2 port) || return 1
+    hy2_hop_inspect "$port" "$count" "$mode" || { err "HY2 跳跃表含外来规则、范围不符或查询失败，拒绝修改"; return 1; }
+    if [ "$mode" = legacy ]; then
+        [ -f "$dir/hop.nft" ] && [ ! -L "$dir/hop.nft" ] \
+            && [ "$(cat "$dir/hop.nft")" = "table inet pd_hy2_hop {
   chain prerouting {
     type nat hook prerouting priority dstnat; policy accept;
-    udp dport ${base_port}-${last_port} redirect to :${base_port}
+    udp dport ${port}-$((port + count - 1)) redirect to :${port}
   }
+}" ] || { err "旧版 HY2 跳跃规则与状态不符，拒绝修改"; return 1; }
+    fi
 }
-EOF
-    atomic_write_file "$SYSTEMD_DIR/pd-hy2-hop.service" 644 <<EOF || return 1
+
+setup_hy2_hop_rules() {
+    local base_port="$1" hop_count="$2" dir unit="$SYSTEMD_DIR/pd-hy2-hop.service"
+    [ "$hop_count" -ge 3 ] 2>/dev/null || return 0
+    dir=$(pdir hy2)
+    [ ! -L "$dir" ] && [ ! -L "$dir/hop.sh" ] || { err "拒绝使用符号链接的 HY2 跳跃路径"; return 1; }
+    if [ -e "$dir/hop.sh" ]; then
+        [ -f "$dir/hop.sh" ] && grep -Fxq '# PD-proxy:hy2-hop' "$dir/hop.sh" \
+            || { err "拒绝覆盖非 PD-proxy 的 HY2 跳跃脚本"; return 1; }
+    fi
+    if [ -e "$unit" ] || [ -L "$unit" ]; then
+        hy2_hop_preflight || return 1
+        if grep -q '^ExecStop=-' "$unit"; then
+            # Finish the validated legacy stop before switching to marked rules.
+            systemctl stop pd-hy2-hop || return 1
+        fi
+    else
+        assert_unit_name_available pd-hy2-hop || return 1
+        hy2_hop_inspect "$base_port" "$hop_count" absent || { err "HY2 跳跃表已存在或查询失败"; return 1; }
+    fi
+    mkdir -p "$dir" || return 1
+    {
+        printf '%s\n' '#!/usr/bin/env bash' '# PD-proxy:hy2-hop' 'set -euo pipefail'
+        declare -f hy2_hop_inspect hy2_hop_runtime
+        printf 'hy2_hop_runtime "$1" %q %q\n' "$base_port" "$hop_count"
+    } | atomic_write_file "$dir/hop.sh" 700 || return 1
+    atomic_write_file "$unit" 644 <<EOF || return 1
 [Unit]
 Description=PD-proxy: Hysteria2 port hopping nft rules
 After=network.target
@@ -1368,13 +1476,13 @@ PartOf=hysteria2.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=${nft_bin} -f $(pdir hy2)/hop.nft
-ExecStop=-${nft_bin} delete table inet pd_hy2_hop
+ExecStart=$dir/hop.sh apply
+ExecStop=$dir/hop.sh remove
 
 [Install]
 WantedBy=multi-user.target
 EOF
-    systemctl daemon-reload
+    systemctl daemon-reload || return 1
     systemctl enable pd-hy2-hop >/dev/null || die "启用 HY2 hop unit 失败"
     systemctl restart pd-hy2-hop || die "HY2 端口跳跃规则加载失败"
     state_set hy2 hop_owned 1 || die "记录 HY2 hop 所有权失败"
@@ -1406,24 +1514,15 @@ EOF
 }
 
 clear_hy2_hop_rules() {
-    local unit="$SYSTEMD_DIR/pd-hy2-hop.service" owned=false rc=0
-    [ -f "$unit" ] && grep -q '^Description=PD-proxy:' "$unit" && owned=true
-    if [ -e "$unit" ] || [ -L "$unit" ]; then
-        [ ! -L "$unit" ] || { err "拒绝删除符号链接 unit: $unit"; return 1; }
-        $owned || { err "拒绝删除非 PD-proxy 的 HY2 hop unit: $unit"; return 1; }
-        systemctl disable --now pd-hy2-hop || rc=1
-        rm -f "$unit" || rc=1
-        systemctl daemon-reload || rc=1
-    fi
-    if command -v nft >/dev/null 2>&1 && nft list table inet pd_hy2_hop >/dev/null 2>&1; then
-        if $owned || [ "$(state_get hy2 hop_owned 2>/dev/null || true)" = "1" ]; then
-            nft delete table inet pd_hy2_hop || rc=1
-        else
-            err "拒绝删除所有权未知的 nft table inet pd_hy2_hop"
-            rc=1
-        fi
-    fi
-    [ "$rc" -eq 0 ] || { err "清理 HY2 端口跳跃资源失败"; return 1; }
+    local unit="$SYSTEMD_DIR/pd-hy2-hop.service"
+    hy2_hop_preflight || return 1
+    [ -e "$unit" ] || return 0
+    systemctl disable --now pd-hy2-hop || return 1
+    # An inactive oneshot may have left a table behind. Reinspect it first.
+    hy2_hop_preflight || return 1
+    if [ "$_HY2_HOP_PRESENT" = 1 ]; then nft delete table inet pd_hy2_hop || return 1; fi
+    rm -f "$unit" || return 1
+    systemctl daemon-reload
 }
 
 extract_targz_binary() {
@@ -1479,17 +1578,13 @@ verify_port() {
 }
 
 verify_hy2_hop() {
-    local port count end
-    port="$1"; count="$2"; end=$((port + count - 1))
+    local port="$1" count="$2"
     verify_port "$port" hysteria2 udp || return 1
     systemctl is-active --quiet pd-hy2-hop 2>/dev/null || { err "HY2 hop unit 未运行"; return 1; }
-    command -v nft >/dev/null 2>&1 || { err "HY2 hop 验证缺少 nft"; return 1; }
-    nft list table inet pd_hy2_hop 2>/dev/null \
-        | tr '\n' ' ' \
-        | grep -Eq "udp dport ${port}-${end} redirect to :${port}([ ;]|$)" || {
-            err "HY2 hop nft 规则与目标范围 ${port}-${end}/udp 不匹配"
-            return 1
-        }
+    hy2_hop_inspect "$port" "$count" && [ "$_HY2_HOP_PRESENT" = 1 ] || {
+        err "HY2 跳跃规则缺失、所有权未知或范围与状态不匹配"
+        return 1
+    }
 }
 
 verify_shadowtls_stack() {
@@ -1528,7 +1623,7 @@ verify_running_protocol() {
     stored_family=$(state_get "$key" listen_family 2>/dev/null || true)
     [ -z "$stored_family" ] || PD_EFFECTIVE_LISTEN_FAMILY="$stored_family"
     [ -n "${PD_EFFECTIVE_LISTEN_FAMILY:-}" ] || PD_EFFECTIVE_LISTEN_FAMILY=auto
-    verify_and_record_listen_families "$key" "$port" "$transport" "$public_svc"
+    verify_and_record_listen_families "$key" "$port" "$transport" "$public_svc" "${2:-}"
 }
 
 save_iptables() {
@@ -1929,6 +2024,14 @@ register_protocols() {
     PROTO[snell_service]="snell"
     PROTO[snell_disk]="20"
 
+    # ShadowTLS 共用 Snell 的安装记录，独立升级时只备份其自身目录和 unit。
+    PROTO[shadowtls_key]="snell"
+    PROTO[shadowtls_name]="ShadowTLS"
+    PROTO[shadowtls_dir]="/opt/shadowtls"
+    PROTO[shadowtls_bin]="/opt/shadowtls/shadow-tls"
+    PROTO[shadowtls_service]="shadowtls-snell"
+    PROTO[shadowtls_disk]="20"
+
     # ---- Hysteria2 ----
     PROTO[hy2_key]="hy2"
     PROTO[hy2_name]="Hysteria2"
@@ -2007,9 +2110,13 @@ assert_install_target_available() {
     fi
     if [ "$proto" = hy2 ] && [ "${PD_OPT_HY2_HOP:-0}" -ge 3 ] 2>/dev/null; then
         assert_unit_name_available pd-hy2-hop || return 1
-        if command -v nft >/dev/null 2>&1 && nft list table inet pd_hy2_hop >/dev/null 2>&1; then
-            err "发现所有权未知的 nft table inet pd_hy2_hop，拒绝覆盖"
-            return 1
+        if command -v nft >/dev/null 2>&1; then
+            local tables
+            tables=$(nft list tables 2>/dev/null) || { err "无法检查 HY2 跳跃表"; return 1; }
+            if grep -Fxq 'table inet pd_hy2_hop' <<< "$tables"; then
+                err "发现所有权未知的 nft table inet pd_hy2_hop，拒绝覆盖"
+                return 1
+            fi
         fi
     fi
 }
@@ -2037,6 +2144,7 @@ assert_owned_resources_safe() {
             return 1
         }
     done
+    [ "$proto" != hy2 ] || hy2_hop_preflight || return 1
     if [ "$proto" = snell ] && { [ -e /opt/shadowtls ] || [ -L /opt/shadowtls ] \
         || [ -e "$SYSTEMD_DIR/shadowtls-snell.service" ] || [ -L "$SYSTEMD_DIR/shadowtls-snell.service" ]; }; then
         [ ! -L /opt/shadowtls ] || { err "ShadowTLS 目录已变为符号链接"; return 1; }
@@ -2067,7 +2175,7 @@ transaction_begin() {
         path=""
         case "$label" in
             proto_dir) path="$dir" ;;
-            shadow_dir) [ "$proto" = snell ] && path=/opt/shadowtls ;;
+            shadow_dir) [ "$proto" = snell ] && path=$(pdir shadowtls) ;;
             proto_unit) path="$SYSTEMD_DIR/${svc}.service" ;;
             shadow_unit) [ "$proto" = snell ] && path="$SYSTEMD_DIR/shadowtls-snell.service" ;;
             hop_unit) [ "$proto" = hy2 ] && path="$SYSTEMD_DIR/pd-hy2-hop.service" ;;
@@ -2113,6 +2221,9 @@ transaction_rollback() {
     local key cur_fw old_fw cur_owned cur_pending
     local -a tx_services=() tx_paths=()
     [ -n "$_PD_TXN_DIR" ] || return 1
+    if [ "$_PD_TXN_PROTO" = hy2 ] && grep -q '^ExecStop=-' "$SYSTEMD_DIR/pd-hy2-hop.service" 2>/dev/null; then
+        hy2_hop_preflight || { err "旧版 HY2 跳跃表验证失败，无法安全停止服务以回滚"; return 1; }
+    fi
     err "操作失败，正在恢复事务前状态..."
     key=$(pkey "$_PD_TXN_PROTO")
     cur_owned=$(state_get "$key" fw_owned 2>/dev/null || true)
@@ -2132,7 +2243,7 @@ transaction_rollback() {
     done
     dir=$(pdir "$_PD_TXN_PROTO")
     tx_paths=("$dir" "$SYSTEMD_DIR/$(psvc "$_PD_TXN_PROTO").service")
-    [ "$_PD_TXN_PROTO" = snell ] && tx_paths+=(/opt/shadowtls "$SYSTEMD_DIR/shadowtls-snell.service")
+    [ "$_PD_TXN_PROTO" = snell ] && tx_paths+=("$(pdir shadowtls)" "$SYSTEMD_DIR/shadowtls-snell.service")
     [ "$_PD_TXN_PROTO" = hy2 ] && tx_paths+=("$SYSTEMD_DIR/pd-hy2-hop.service")
     for path in "${tx_paths[@]}"; do
         if [ -L "$path" ]; then
@@ -2149,9 +2260,14 @@ transaction_rollback() {
             cp -a "$_PD_TXN_DIR/items/$label" "$path" || rc=1
         done < "$_PD_TXN_DIR/manifest"
     fi
-    transaction_restore_state || rc=1
+    if [ "$_PD_TXN_PROTO" != shadowtls ]; then transaction_restore_state || rc=1; fi
     systemctl daemon-reload >/dev/null 2>&1 || rc=1
-    firewall_restore_owned "$key" || rc=1
+    if [ "$_PD_TXN_PROTO" = hy2 ] && grep -q '^ExecStop=-' "$SYSTEMD_DIR/pd-hy2-hop.service" 2>/dev/null; then
+        hy2_hop_preflight || { err "旧版 HY2 跳跃表验证失败，无法安全恢复服务"; return 1; }
+    fi
+    if [ "$_PD_TXN_PROTO" != shadowtls ]; then
+        firewall_restore_owned "$key" || rc=1
+    fi
     while read -r svc active enabled; do
         if [ "$enabled" = 1 ]; then
             systemctl enable "$svc" >/dev/null 2>&1 || rc=1
@@ -2296,10 +2412,10 @@ snell_installed_major() {
 }
 
 snell_get_version() {
-    local major="${1:-${PD_OPT_SNELL_MAJOR:-5}}" v cache_file
+    local major="${1:-${PD_OPT_SNELL_MAJOR:-5}}" v cache_file mode="${2:-install}"
     snell_validate_major "$major" || return 1
     cache_file="$BASE_DIR/.snell-version-${major}-${ARCH}"
-    mkdir -p "$BASE_DIR"
+    [ "$mode" = check ] || mkdir -p "$BASE_DIR"
     if [ -n "${PD_SNELL_VERSION:-}" ]; then
         [[ "$PD_SNELL_VERSION" =~ ^v${major}\.[0-9]+\.[0-9]+[a-z0-9]*$ ]] \
             || die "PD_SNELL_VERSION与所选Snell v${major}不匹配"
@@ -2320,6 +2436,21 @@ snell_get_version() {
                 | { [ "$major" = 6 ] && cat || grep -E "^v${major}\.[0-9]+\.[0-9]+$"; } \
                 | snell_version_sort | sed -n '1p' || true)
         fi
+    fi
+    # 更新检查既不写入缓存，也不把旧缓存或探测到的可下载版本当成最新版。
+    if [ "$mode" = check ]; then
+        [ -n "$v" ] || { err "无法确认 Snell v$major 的官方版本"; return 1; }
+        local label
+        label=$(awk -v version="$v" '
+            /^#+ / && $2 == version {
+                if (tolower($0) ~ /beta/) print "Beta"
+                else if (tolower($0) ~ /(^|[^a-z])rc([0-9]*)([^a-z]|$)|release candidate/) print "RC"
+                else if (tolower($0) ~ /stable|final|正式版/) print "正式版"
+                exit
+            }
+        ' <<< "$manual")
+        printf '%s%s\n' "$v" "${label:+ $label}"
+        return 0
     fi
     if [ -n "$v" ]; then
         printf '%s\n' "$v" | atomic_write_file "$cache_file" 600
@@ -2346,8 +2477,28 @@ snell_get_version() {
     return 1
 }
 
+# 暂存与安装共用下载和校验流程。仅把通过校验的文件交给调用者；
+# 子 Shell 中即使下载助手调用 die，也只清理这一次下载的临时文件。
+stage_protocol_binary() (
+    local proto="$1" ver="$2" dest="$3" work tmp_start=${#_PD_TMPFILES[@]}
+    [ -n "$dest" ] && [ ! -e "$dest" ] && [ ! -L "$dest" ] || {
+        err "升级暂存路径无效或已存在"
+        return 1
+    }
+    require_version "$ver" "$proto"
+    trap "cleanup_tmpfiles_from $tmp_start" EXIT
+    mktemp_dir_pd work
+    case "$proto" in
+        snell|hy2|vless|shadowtls) "${proto}_download" "$ver" "$work/candidate" || return 1 ;;
+        anytls) anytls_download "$ver" "$work/candidate" "${4:-}" || return 1 ;;
+        *) err "不支持的升级组件"; return 1 ;;
+    esac
+    [ -f "$work/candidate" ] && [ ! -L "$work/candidate" ] && [ -x "$work/candidate" ] || return 1
+    mv "$work/candidate" "$dest"
+)
+
 snell_download() {
-    local ver="$1" major
+    local ver="$1" major target="${2:-$(pbin snell)}"
     major=$(snell_version_major "$ver") || return 1
     require_version "$ver" "Snell v${major}"
     if [ "$major" = 6 ]; then
@@ -2358,15 +2509,15 @@ snell_download() {
     fi
     local url="https://dl.nssurge.com/snell/snell-server-${ver}-linux-$(snell_arch).zip"
     step "下载 Snell v${major} $ver ..."
-    mkdir -p "$(pdir snell)"
+    mkdir -p "${target%/*}" || return 1
     local tmpzip
     mktemp_pd tmpzip
     download_https "$url" "$tmpzip" "Snell v${major} $ver" \
         || die "Snell v${major}下载失败: $url"
-    extract_zip_binary "$tmpzip" snell-server "$(pbin snell)" "Snell v${major}" \
+    extract_zip_binary "$tmpzip" snell-server "$target" "Snell v${major}" \
         || die "Snell v${major}安全解压失败"
     rm -f "$tmpzip"
-    verify_download "$(pbin snell)" "Snell v${major}" 50000
+    verify_download "$target" "Snell v${major}" 50000 || return 1
     info "Snell v${major}下载完成"
 }
 
@@ -2527,48 +2678,59 @@ repair_anytls_ipv6() {
 # ShadowTLS（Snell 增强模式）
 # ============================================================
 
-install_shadowtls() {
-    local dir bin
-    dir="/opt/shadowtls"
-    bin="$dir/shadow-tls"
-
+shadowtls_get_version() {
     local ver
     ver=$(curl_https -fs --retry 3 --max-time 15 "https://api.github.com/repos/ihciah/shadow-tls/releases/latest" 2>/dev/null \
         | json_tag_name || true)
-    [ -n "$ver" ] || die "ShadowTLS 版本检测失败"
+    [[ "$ver" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { err "ShadowTLS 版本检测失败"; return 1; }
+    printf '%s\n' "$ver"
+}
 
+shadowtls_installed_version() {
+    local bin="${1:-/opt/shadowtls/shadow-tls}" output
+    [ -f "$bin" ] && [ ! -L "$bin" ] && [ -x "$bin" ] || return 1
+    output=$("$bin" --version 2>&1) || return 1
+    [[ "$output" =~ (^|[[:space:]])v?([0-9]+\.[0-9]+\.[0-9]+)($|[[:space:]]) ]] || return 1
+    printf 'v%s\n' "${BASH_REMATCH[2]}"
+}
+
+shadowtls_download() {
+    local ver="$1" target="$2"
+    # shadow-tls release 用 x86_64 / aarch64 而非 amd64 / arm64
+    local stls_arch="$ARCH"
+    [ "$ARCH" = "amd64" ] && stls_arch="x86_64"
+    [ "$ARCH" = "arm64" ] && stls_arch="aarch64"
+    local url="https://github.com/ihciah/shadow-tls/releases/download/${ver}/shadow-tls-${stls_arch}-unknown-linux-musl"
+    step "下载 ShadowTLS $ver ..."
+    download_https "$url" "$target" "ShadowTLS $ver" "ihciah/shadow-tls" "$ver" || return 1
+    verify_download "$target" "ShadowTLS" 1000000 || return 1
+    chmod 755 "$target" || return 1
+    info "ShadowTLS 下载完成"
+}
+
+install_shadowtls() (
+    local dir=/opt/shadowtls bin ver current_ver work tmp_start=${#_PD_TMPFILES[@]}
+    bin="$dir/shadow-tls"
+    ver=$(shadowtls_get_version) || return 1
     if [ -x "$bin" ]; then
-        local current_ver
-        current_ver=$("$bin" --version 2>/dev/null | sed -n 's/.*\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -1 || echo "")
-        if [ "v${current_ver}" = "$ver" ]; then
+        current_ver=$(shadowtls_installed_version "$bin" || true)
+        if [ "$current_ver" = "$ver" ]; then
             info "ShadowTLS 已是最新版 $ver" >&2
             echo "$bin"
             return 0
         fi
         step "升级 ShadowTLS ${current_ver:-unknown} → $ver ..." >&2
-    else
-        step "下载 ShadowTLS $ver ..." >&2
     fi
-
-    # shadow-tls release 用 x86_64 / aarch64 而非 amd64 / arm64
-    local stls_arch="$ARCH"
-    [ "$stls_arch" = "amd64" ] && stls_arch="x86_64"
-    [ "$stls_arch" = "arm64" ] && stls_arch="aarch64"
-    local url="https://github.com/ihciah/shadow-tls/releases/download/${ver}/shadow-tls-${stls_arch}-unknown-linux-musl"
-    mkdir -p "$dir"
-    chmod 755 "$dir"
+    trap "cleanup_tmpfiles_from $tmp_start" EXIT
+    mktemp_dir_pd work
+    shadowtls_download "$ver" "$work/candidate" >&2 || die "ShadowTLS 下载失败"
+    mkdir -p "$dir" || return 1
+    chmod 755 "$dir" || return 1
     printf '%s\n' "PD-proxy owned resource" | atomic_write_file "$dir/.pd-proxy-owned" 600 \
         || die "写入 ShadowTLS 所有权标记失败"
-    local tmpbin
-    mktemp_pd tmpbin
-    download_https "$url" "$tmpbin" "ShadowTLS $ver" "ihciah/shadow-tls" "$ver" >&2 \
-        || { rm -f "$tmpbin"; die "ShadowTLS 下载失败"; }
-    mv "$tmpbin" "$bin"
-    chmod 755 "$bin"
-    verify_download "$bin" "ShadowTLS" 1000000 >&2
-    info "ShadowTLS 下载完成" >&2
+    mv "$work/candidate" "$bin" || return 1
     echo "$bin"
-}
+)
 
 write_shadowtls_unit() {
     local ext_port="$1" int_port="$2" sni="$3" tls_pass="$4" v3_arg="$5" bin="$6" listen
@@ -2618,12 +2780,17 @@ snell_shadowtls_configure() {
     [ "$tls_version" = "v2" ] && v3_arg=""
     step "配置ShadowTLS ${tls_version} (SNI: $sni) ..."
     local svc="shadowtls-snell" bin
-    bin=$(install_shadowtls)
+    if [ -f "$SYSTEMD_DIR/shadowtls-snell.service" ]; then
+        bin=$(pbin shadowtls)
+        [ -x "$bin" ] && [ -f "$bin" ] && [ ! -L "$bin" ] || die "现有 ShadowTLS 程序无效"
+    else
+        bin=$(install_shadowtls) || return 1
+    fi
     write_shadowtls_unit "$ext_port" "$int_port" "${sni}:443" "$tls_pass" "$v3_arg" "$bin"
     systemctl daemon-reload
     systemctl enable "$svc" >/dev/null || { err "ShadowTLS enable失败"; return 1; }
     systemctl restart "$svc" || { err "ShadowTLS启动失败，查看journalctl -u $svc -n 20"; return 1; }
-    info "ShadowTLS ${tls_version}已启动（公网$ext_port → Snell本机$int_port）"
+    info "ShadowTLS ${tls_version}已启动（公网${ext_port} → Snell本机${int_port}）"
 }
 
 snell_current_mode() {
@@ -2758,17 +2925,17 @@ hy2_get_version() {
 }
 
 hy2_download() {
-    local ver="$1"
+    local ver="$1" target="${2:-$(pbin hy2)}"
     local url="https://github.com/apernet/hysteria/releases/download/app/${ver}/hysteria-linux-${ARCH}"
     step "下载 Hysteria2 $ver ..."
-    mkdir -p "$(pdir hy2)"
+    mkdir -p "${target%/*}" || return 1
     local tmpbin
     mktemp_pd tmpbin
     download_https "$url" "$tmpbin" "Hysteria2 $ver" "apernet/hysteria" "app/$ver" \
         || { rm -f "$tmpbin"; die "Hysteria2 下载失败: $url"; }
-    mv "$tmpbin" "$(pbin hy2)"
-    chmod 755 "$(pbin hy2)"
-    verify_download "$(pbin hy2)" "Hysteria2" 5000000
+    verify_download "$tmpbin" "Hysteria2" 5000000 || return 1
+    chmod 755 "$tmpbin" || return 1
+    mv "$tmpbin" "$target" || return 1
     info "Hysteria2 下载完成"
 }
 
@@ -2872,21 +3039,21 @@ vless_get_version() {
 }
 
 vless_download() {
-    local ver="$1"
+    local ver="$1" target="${2:-$(pbin vless)}"
     local arch_suffix="64"
     [ "$ARCH" = "arm64" ] && arch_suffix="arm64-v8a"
     require_version "$ver" "Xray"
     local url="https://github.com/XTLS/Xray-core/releases/download/${ver}/Xray-linux-${arch_suffix}.zip"
     step "下载 Xray-core $ver ..."
-    mkdir -p "$(pdir vless)"
+    mkdir -p "${target%/*}" || return 1
     local tmpzip
     mktemp_pd tmpzip
     download_https "$url" "$tmpzip" "Xray $ver" "XTLS/Xray-core" "$ver" \
         || die "Xray 下载失败: $url"
-    extract_zip_binary "$tmpzip" xray "$(pbin vless)" "Xray" \
+    extract_zip_binary "$tmpzip" xray "$target" "Xray" \
         || die "Xray 安全解压失败"
     rm -f "$tmpzip"
-    verify_download "$(pbin vless)" "Xray" 5000000
+    verify_download "$target" "Xray" 5000000 || return 1
     info "Xray-core 下载完成"
 }
 
@@ -3051,48 +3218,52 @@ anytls_get_version() {
 }
 
 anytls_download_singbox() {
-    local ver="$1" ver_num="${ver#v}" arch_asset="$ARCH"
+    local ver="$1" target="$2" arch_asset="$ARCH"
+    local ver_num="${ver#v}"
     require_version "$ver" "sing-box"
     case "$arch_asset" in amd64|arm64) ;; *) die "sing-box AnyTLS 仅支持当前脚本已验证架构 amd64/arm64，当前: $arch_asset" ;; esac
     local asset="sing-box-${ver_num}-linux-${arch_asset}.tar.gz"
     local url="https://github.com/SagerNet/sing-box/releases/download/${ver}/${asset}"
     step "下载 sing-box $ver ..."
-    mkdir -p "$(pdir anytls)"
-    chmod 755 "$(pdir anytls)"
     local tmptgz
     mktemp_pd tmptgz
     download_https "$url" "$tmptgz" "sing-box $ver" "SagerNet/sing-box" "$ver" "$asset" \
         || die "sing-box 下载失败: $url"
-    extract_targz_binary "$tmptgz" sing-box "$(pdir anytls)/sing-box" "sing-box" \
+    extract_targz_binary "$tmptgz" sing-box "$target" "sing-box" \
         || die "sing-box 安全解压失败"
     rm -f "$tmptgz"
-    verify_download "$(pdir anytls)/sing-box" "sing-box" 5000000
+    verify_download "$target" "sing-box" 5000000 || return 1
     info "sing-box 下载完成"
 }
 
 anytls_download_legacy() {
-    local ver="$1"
+    local ver="$1" target="$2"
     local ver_num="${ver#v}"
     local url="https://github.com/anytls/anytls-go/releases/download/${ver}/anytls_${ver_num}_linux_${ARCH}.zip"
     step "下载 AnyTLS $ver ..."
-    mkdir -p "$(pdir anytls)"
-    chmod 755 "$(pdir anytls)"
     local tmpzip
     mktemp_pd tmpzip
     download_https "$url" "$tmpzip" "AnyTLS $ver" "anytls/anytls-go" "$ver" \
         || die "AnyTLS 下载失败: $url"
-    extract_zip_binary "$tmpzip" anytls-server "$(pdir anytls)/anytls-server" "AnyTLS" \
+    extract_zip_binary "$tmpzip" anytls-server "$target" "AnyTLS" \
         || die "AnyTLS 安全解压失败"
     rm -f "$tmpzip"
-    verify_download "$(pdir anytls)/anytls-server" "AnyTLS" 1000000
+    verify_download "$target" "AnyTLS" 1000000 || return 1
     info "AnyTLS 下载完成"
 }
 
 anytls_download() {
-    local ver="$1"
-    case "$(anytls_backend)" in
-        sing-box) anytls_download_singbox "$ver" ;;
-        anytls-go) anytls_download_legacy "$ver" ;;
+    local ver="$1" target="${2:-}" backend="${3:-}"
+    [ -n "$backend" ] || backend=$(anytls_backend) || return 1
+    if [ -z "$target" ]; then
+        target=$(pbin anytls) || return 1
+        mkdir -p "${target%/*}" || return 1
+        chmod 755 "${target%/*}" || return 1
+    fi
+    case "$backend" in
+        sing-box) anytls_download_singbox "$ver" "$target" ;;
+        anytls-go) anytls_download_legacy "$ver" "$target" ;;
+        *) err "无法确认 AnyTLS 后端"; return 1 ;;
     esac
 }
 
@@ -3335,7 +3506,7 @@ install_protocol() {
     local proto="$1" key cur_sts=false want_sts=false current_major requested_major
     assert_base_dir_safe || return 1
     key=$(pkey "$proto")
-    if state_installed "$key" && [ "$proto" = anytls ]; then
+    if state_installed "$key" && [ "$proto" = anytls ] && [ -n "${PD_ANYTLS_BACKEND:-}" ]; then
         local installed_backend desired_backend
         desired_backend="${PD_OPT_ANYTLS_BACKEND:-sing-box}"
         installed_backend=$(state_get anytls backend 2>/dev/null || true)
@@ -3365,7 +3536,12 @@ install_protocol() {
                     || { err "现有Snell为v${current_major}；安装命令不会覆盖切换协议大版本"; return 1; }
             fi
             [ -f "$SYSTEMD_DIR/shadowtls-snell.service" ] && cur_sts=true
-            [ "$PD_OPT_SNELL_MODE" = shadowtls ] && want_sts=true
+            case "${PD_SNELL_MODE:-}" in
+                "") want_sts="$cur_sts" ;;
+                shadowtls) want_sts=true ;;
+                standard) want_sts=false ;;
+                *) err "PD_SNELL_MODE 仅支持 standard 或 shadowtls"; return 1 ;;
+            esac
             if [ "$cur_sts" != "$want_sts" ]; then
                 if $want_sts; then
                     snell_enable_shadowtls
@@ -3375,9 +3551,8 @@ install_protocol() {
                 return $?
             fi
         fi
-        warn "$(pname "$proto") 已安装，执行当前大版本最新版检查..."
-        upgrade_protocol "$proto"
-        return $?
+        info "$(pname "$proto") 已安装，保留当前版本和配置。升级请用 pd --upgrade $proto"
+        return 0
     fi
     assert_install_target_available "$proto" || return 1
     transaction_begin "$proto" || { transaction_discard_unstarted; return 1; }
@@ -3643,100 +3818,267 @@ uninstall_protocol_impl() {
 # 协议升级 / 重启 / 纯配置
 # ============================================================
 
+# 将版本查询与写操作分开。交互菜单保存用户看到的结果，写锁内再次核对。
+UPDATE_COMPONENTS=(manager snell shadowtls hy2 vless anytls)
+
+update_component_name() {
+    case "$1" in
+        manager) echo "PD 管理脚本" ;;
+        vless) echo "VLESS Reality (Xray)" ;;
+        *) pname "$1" ;;
+    esac
+}
+
+update_channel() {
+    case "$1" in
+        *rc*) echo RC ;;
+        *b*) echo Beta ;;
+        *) echo 正式版 ;;
+    esac
+}
+
+inspect_update() {
+    local component="$1" major backend="" candidate label="" unit dir bin
+    UPDATE_NAME=$(update_component_name "$component")
+    UPDATE_CURRENT=""
+    UPDATE_TARGET=""
+    UPDATE_CHANNEL=""
+    UPDATE_STATUS=error
+    UPDATE_HINT="本地版本无法确认"
+    if [ "$component" = manager ]; then
+        UPDATE_CURRENT="$VERSION"
+    else
+        if [ -L "$STATE_FILE" ] || { [ -e "$STATE_FILE" ] && [ ! -r "$STATE_FILE" ]; }; then
+            UPDATE_HINT="状态不可读，请用 sudo pd --check-update"
+            return 1
+        fi
+        if ! state_installed "$(pkey "$component")"; then
+            UPDATE_STATUS=absent
+            return 0
+        fi
+        if [ "$component" = shadowtls ]; then
+            unit="$SYSTEMD_DIR/shadowtls-snell.service"
+            dir=$(pdir shadowtls)
+            if [ ! -e "$unit" ] && [ ! -L "$unit" ]; then
+                UPDATE_STATUS=absent
+                return 0
+            fi
+            UPDATE_HINT="无法核实 ShadowTLS 服务或版本"
+            unit_is_pd_owned "$unit" && [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
+            bin=$(pbin shadowtls) || return 1
+            [ "$(awk '/^ExecStart=/ { sub(/^ExecStart=/, ""); print $1 }' "$unit")" = "$bin" ] || return 1
+            [ -O "$bin" ] && [ ! -L "$dir/.pd-proxy-owned" ] || return 1
+            if [ -e "$dir/.pd-proxy-owned" ]; then
+                [ -f "$dir/.pd-proxy-owned" ] && grep -Fxq 'PD-proxy owned resource' "$dir/.pd-proxy-owned" || return 1
+            fi
+            UPDATE_CURRENT=$(shadowtls_installed_version "$bin") || return 1
+        else
+            UPDATE_CURRENT=$(state_get "$(pkey "$component")" version) || return 1
+        fi
+    fi
+    if ! valid_update_version "$UPDATE_CURRENT"; then UPDATE_CURRENT=""; return 1; fi
+
+    UPDATE_HINT="版本查询失败，请检查网络或更新源"
+    case "$component" in
+        manager) candidate=$(manager_latest_version) || return 1 ;;
+        snell)
+            major=$(snell_installed_major) || return 1
+            UPDATE_NAME="Snell v$major"
+            if [ -f "$SYSTEMD_DIR/shadowtls-snell.service" ]; then UPDATE_NAME+="（已启用 ShadowTLS）"; fi
+            [ "$(snell_version_major "$UPDATE_CURRENT")" = "$major" ] || {
+                UPDATE_HINT="本机 Snell 大版本记录不一致"; return 1
+            }
+            candidate=$(snell_get_version "$major" check) || return 1
+            case "$candidate" in
+                *" Beta"|*" RC"|*" 正式版") label="${candidate##* }"; candidate="${candidate% *}" ;;
+            esac
+            if [ "$major" = 6 ] && [ -z "$label" ] && [[ "$candidate" =~ ^v6\.[0-9]+\.[0-9]+$ ]]; then
+                label="发布类型待确认"
+            fi
+            [[ "$candidate" = "v$major."* ]] || return 1 ;;
+        anytls)
+            backend=$(anytls_backend) || return 1
+            UPDATE_NAME="AnyTLS ($backend)"
+            candidate=$(anytls_get_version) || return 1 ;;
+        hy2|vless|shadowtls) candidate=$("${component}_get_version") || return 1 ;;
+        *) return 1 ;;
+    esac
+    valid_update_version "$candidate" || return 1
+    UPDATE_TARGET="$candidate"
+    UPDATE_CHANNEL="${label:-$(update_channel "$candidate")}"
+    if [ "$component" = manager ]; then UPDATE_CHANNEL="管理脚本"; fi
+    UPDATE_STATUS=$(update_version_order "$UPDATE_CURRENT" "$candidate") || return 1
+    if { [ "$component" = snell ] && [ -n "${PD_SNELL_VERSION:-}" ]; } ||
+       { [ "$component" = anytls ] && [ "$backend" = sing-box ] && [ -n "${PD_OPT_ANYTLS_SINGBOX_VERSION:-}" ]; }; then
+        UPDATE_CHANNEL+=" · 指定版本"
+    fi
+    UPDATE_HINT=""
+}
+
+display_update() {
+    local prefix="${1:-}" current="${UPDATE_CURRENT#v}" target="${UPDATE_TARGET#v}"
+    printf '%s%s' "$prefix" "$UPDATE_NAME"
+    if [ -n "$prefix" ] && [ "$UPDATE_STATUS" != absent ]; then printf '\n  '; fi
+    [ -z "$current" ] || printf '  v%s' "$current"
+    case "$UPDATE_STATUS" in
+        absent) printf '  未安装\n' ;;
+        newer) printf ' → v%s  %s · 可更新\n' "$target" "$UPDATE_CHANNEL" ;;
+        same) printf '  %s · 无需更新\n' "$UPDATE_CHANNEL" ;;
+        older) printf '  目标 v%s 较旧，拒绝降级\n' "$target" ;;
+        *) printf '  %s\n' "$UPDATE_HINT" ;;
+    esac
+}
+
+check_updates() {
+    local component index=2 prefix="" failed=0 _PD_VERSION_QUERY=1
+    title "更新中心 · 检查版本"
+    for component in "${UPDATE_COMPONENTS[@]}"; do
+        inspect_update "$component" 2>/dev/null || failed=1
+        if [ "${1:-}" = menu ]; then
+            prefix="    "
+            if [ "$UPDATE_STATUS" = newer ]; then prefix="[$index] "; fi
+            update_choices[$index]="$component"
+            update_offers[$index]=""
+            if [ "$UPDATE_STATUS" = newer ]; then
+                update_offers[$index]="$UPDATE_CURRENT|$UPDATE_TARGET|$UPDATE_CHANNEL|$UPDATE_NAME"
+            fi
+            update_rows[$index]=$(display_update "$prefix")
+            printf '%s\n' "${update_rows[$index]}"
+        else
+            display_update
+            if [ "$UPDATE_STATUS" = newer ]; then
+                case "$component" in
+                    manager) echo '  更新菜单和脚本    sudo pd --update' ;;
+                    *) printf '  升级此服务端      sudo pd --upgrade %s\n' "$component" ;;
+                esac
+            fi
+        fi
+        index=$((index + 1))
+    done
+    return "$failed"
+}
+
+# 更新日志只保留最近 50 次成功切换，无命令参数、下载地址或配置内容。
+record_update() {
+    local component="$1" before="$2" after="$3" stamp previous="" file="$BASE_DIR/update-history"
+    valid_update_version "$before" && valid_update_version "$after" || return 0
+    if [ -L "$file" ] || { [ -e "$file" ] && { [ ! -f "$file" ] || [ "$(head -n 1 "$file")" != '# PD-proxy update history' ]; }; }; then
+        warn "更新成功，历史文件所有权无法确认，已跳过记录"
+        return 0
+    fi
+    if [ -f "$file" ]; then
+        previous=$(sed -n '2,50p' "$file") || { warn "读取更新历史失败"; return 0; }
+    fi
+    stamp=$(date -u '+%Y-%m-%dT%H:%M:%SZ') || return 0
+    {
+        echo '# PD-proxy update history'
+        printf '%s %s %s %s\n' "$stamp" "$component" "${before#v}" "${after#v}"
+        if [ -n "$previous" ]; then printf '%s\n' "$previous"; fi
+    } | atomic_write_file "$file" 600 || warn "更新成功，历史记录写入失败"
+    return 0
+}
+
+show_update_history() {
+    local file="$BASE_DIR/update-history" stamp component before after extra shown=0
+    if [ -f "$file" ] && [ ! -L "$file" ] && [ -r "$file" ]; then
+        while read -r stamp component before after extra; do
+            [[ "$stamp" =~ ^[0-9-]+T[0-9:]+Z$ ]] && [ -z "$extra" ] || continue
+            case "$component" in manager|snell|shadowtls|hy2|vless|anytls) ;; *) continue ;; esac
+            valid_update_version "$before" && valid_update_version "$after" || continue
+            printf '%s  %s  v%s → v%s\n' "$stamp" "$(update_component_name "$component")" "$before" "$after"
+            shown=$((shown + 1))
+            [ "$shown" -lt "${1:-50}" ] || break
+        done < "$file"
+    fi
+    if [ "$shown" = 0 ]; then echo '暂无成功更新记录'; fi
+}
+
 upgrade_protocol() {
-    local proto="$1" key name
-    key=$(pkey "$proto"); name=$(pname "$proto")
-    state_installed "$key" || { err "$name 未安装，无法升级"; return 1; }
+    local proto="$1" expected="${2:-}" bin staged replacement rc
+    case "$proto" in snell|shadowtls|hy2|vless|anytls) ;; *) return 1 ;; esac
+    inspect_update "$proto" || { err "${UPDATE_NAME}：${UPDATE_HINT}"; return 1; }
+    display_update
+    case "$UPDATE_STATUS" in
+        same) return 0 ;;
+        newer) ;;
+        *) return 1 ;;
+    esac
+    if [ -n "$expected" ] && [ "$expected" != "$UPDATE_CURRENT|$UPDATE_TARGET|$UPDATE_CHANNEL|$UPDATE_NAME" ]; then
+        err "版本或后端已变化，请重新检查并确认"
+        return 1
+    fi
+    bin=$(pbin "$proto") || return 1
+    [ -f "$bin" ] && [ ! -L "$bin" ] || { err "旧二进制缺失或不是普通文件"; return 1; }
+    [ ! -e "$bin.bak" ] && [ ! -L "$bin.bak" ] || { err "发现陈旧备份，拒绝升级: $bin.bak"; return 1; }
+    check_disk "$(pdisk "$proto")"
+    mktemp_dir_pd staged
+    stage_protocol_binary "$proto" "$UPDATE_TARGET" "$staged/candidate" \
+        || { err "候选程序下载或校验失败，保留当前服务"; return 1; }
+    if [ "$proto" = shadowtls ]; then
+        systemctl is-active --quiet snell || { err "独立升级 ShadowTLS 需要 Snell 已在运行"; return 1; }
+    fi
+
+    # 在停服前完成备份和跨文件系统复制。最终切换只需同目录重命名。
     transaction_begin "$proto" || { transaction_discard_unstarted; return 1; }
-    transaction_run upgrade_protocol_impl "$proto"
+    replacement=$(mktemp "${bin}.new.XXXXXX") || { transaction_discard_unstarted; return 1; }
+    _PD_TMPFILES+=("$replacement")
+    if ! cp -p "$staged/candidate" "$replacement" || [ ! -x "$replacement" ]; then
+        transaction_discard_unstarted
+        err "候选程序暂存失败，保留当前服务"
+        return 1
+    fi
+    transaction_run upgrade_protocol_impl "$proto" "$bin" "$replacement" "$UPDATE_TARGET"
+    rc=$?
+    [ "$rc" = 0 ] || return "$rc"
+    record_update "$proto" "$UPDATE_CURRENT" "$UPDATE_TARGET"
+    info "$UPDATE_NAME 已升级至 v${UPDATE_TARGET#v}"
 }
 
 upgrade_protocol_impl() {
-    local proto="$1" key name svc bin bin_bak ver="" old_ver port hop transport major=""
-    local was_active=false shadow_active=false shadow_enabled=false hop_active=false hop_enabled=false download_main=true
-    key=$(pkey "$proto"); name=$(pname "$proto"); svc=$(psvc "$proto"); bin=$(pbin "$proto")
-    [ "$proto" = anytls ] && name="AnyTLS ($(anytls_backend))"
-    bin_bak="${bin}.bak"
-    title "升级 $name"
-    check_disk "$(pdisk "$proto")"
+    local proto="$1" bin="$2" replacement="$3" ver="$4" key svc port hop=0
+    local was_active=false has_shadow=false shadow_active=false hop_active=false hop_enabled=false
+    key=$(pkey "$proto")
+    svc=$(psvc "$proto")
     systemctl is-active --quiet "$svc" 2>/dev/null && was_active=true
-    systemctl is-active --quiet shadowtls-snell 2>/dev/null && shadow_active=true
-    systemctl is-enabled --quiet shadowtls-snell 2>/dev/null && shadow_enabled=true
-    systemctl is-active --quiet pd-hy2-hop 2>/dev/null && hop_active=true
-    systemctl is-enabled --quiet pd-hy2-hop 2>/dev/null && hop_enabled=true
-    old_ver=$(state_get "$key" version)
-
-    if [ "$proto" = snell ]; then
-        major=$(snell_installed_major) || die "无法识别已安装Snell大版本"
-        step "获取Snell v${major}最新版本..."
-        ver=$(snell_get_version "$major") || die "Snell v${major}版本检测失败，已停止升级"
-    else
-        step "获取最新版本..."
-        ver=$("${proto}_get_version") || die "$name 版本检测失败，已停止升级"
-    fi
-    require_version "$ver" "$name"
-    [ "$ver" = "$old_ver" ] && download_main=false
-    if ! $download_main && ! { [ "$proto" = snell ] && [ -f "$SYSTEMD_DIR/shadowtls-snell.service" ]; }; then
-        info "$name 已是最新版 ($ver)，跳过"
-        return 0
-    fi
-    info "版本: $old_ver → $ver"
-
-    [ -f "$bin" ] && [ ! -L "$bin" ] || die "旧二进制缺失或不是普通文件: $bin"
-    [ ! -e "$bin_bak" ] && [ ! -L "$bin_bak" ] || die "发现陈旧备份，拒绝升级: $bin_bak"
-    cp -p "$bin" "$bin_bak" || die "创建升级备份失败，已停止"
-
-    $shadow_active && systemctl stop shadowtls-snell
-    $was_active && systemctl stop "$svc"
-    if $download_main; then
-        step "下载候选版本..."
-        if [ "$proto" = snell ]; then
-            snell_download "$ver"
-        else
-            "${proto}_download" "$ver"
+    if [ "$proto" = snell ] && [ -f "$SYSTEMD_DIR/shadowtls-snell.service" ]; then
+        has_shadow=true
+        systemctl is-active --quiet shadowtls-snell 2>/dev/null && shadow_active=true
+        if $shadow_active; then systemctl stop shadowtls-snell || die "停止 ShadowTLS 失败"; fi
+    elif [ "$proto" = hy2 ]; then
+        hy2_hop_preflight || die "HY2 跳跃规则复核失败"
+        hop=$(state_get "$key" hop)
+        if [ "${hop:-0}" -ge 3 ] 2>/dev/null; then
+            port=$(state_get "$key" port)
+            systemctl is-active --quiet pd-hy2-hop 2>/dev/null && hop_active=true
+            systemctl is-enabled --quiet pd-hy2-hop 2>/dev/null && hop_enabled=true
         fi
     fi
-
+    if $was_active; then systemctl stop "$svc" || die "停止 $svc 失败"; fi
+    mv -f "$replacement" "$bin" || die "切换候选版本失败"
     systemctl start "$svc" || die "候选版本启动失败: journalctl -u $svc -n 20"
-    port=$(state_get "$key" port)
-    hop=$(state_get "$key" hop)
-    if [ "$proto" = snell ] && [ -f "$SYSTEMD_DIR/shadowtls-snell.service" ]; then
-        install_shadowtls >/dev/null
-        systemctl restart shadowtls-snell || die "ShadowTLS 候选启动失败"
-        local inner_port
-        inner_port=$(conf_value listen "$(pdir snell)/snell.conf" | sed 's/.*://')
-        verify_shadowtls_stack "$port" "$inner_port" || die "ShadowTLS 两层候选验证失败"
-    elif [ "$proto" = hy2 ] && [ "${hop:-0}" -ge 3 ] 2>/dev/null; then
-        setup_hy2_hop_rules "$port" "$hop"
-        verify_hy2_hop "$port" "$hop" || die "HY2 hop 候选验证失败"
-    else
-        transport=$(protocol_transport "$proto")
-        verify_port "$port" "$svc" "$transport" || die "候选版本传输验证失败"
+    if $has_shadow; then
+        systemctl start shadowtls-snell || die "恢复 ShadowTLS 失败"
+    elif [ "${hop:-0}" -ge 3 ] 2>/dev/null; then
+        setup_hy2_hop_rules "$port" "$hop" || die "HY2 跳跃规则加载失败"
     fi
-    local public_svc="$svc"
-    [ "$proto" = snell ] && [ -f "$SYSTEMD_DIR/shadowtls-snell.service" ] && public_svc=shadowtls-snell
-    local stored_family
-    stored_family=$(state_get "$key" listen_family 2>/dev/null || true)
-    [ -z "$stored_family" ] || PD_EFFECTIVE_LISTEN_FAMILY="$stored_family"
-    [ -n "${PD_EFFECTIVE_LISTEN_FAMILY:-}" ] || PD_EFFECTIVE_LISTEN_FAMILY=auto
-    verify_and_record_listen_families "$key" "$port" "$(protocol_transport "$proto")" "$public_svc" \
-        || die "候选版本监听地址族验证失败"
 
-    state_set "$key" version "$ver"
-    [ "$proto" != snell ] || state_set "$key" snell_major "$major"
-    rm -f "$bin_bak" || die "清理升级备份失败"
-    if ! $was_active; then systemctl stop "$svc" || die "恢复原停止状态失败"; fi
-    if [ "$proto" = snell ] && [ -f "$SYSTEMD_DIR/shadowtls-snell.service" ] && ! $shadow_active; then
+    if [ "$proto" = shadowtls ]; then
+        verify_running_protocol snell verify_only || die "ShadowTLS 双层或监听地址族验证失败"
+    else
+        verify_running_protocol "$proto" || die "候选版本服务或监听地址族验证失败"
+        state_set "$key" version "$ver" || die "记录升级版本失败"
+        if [ "$proto" = snell ]; then
+            state_set snell snell_major "$(snell_version_major "$ver")" || die "记录 Snell 大版本失败"
+        fi
+    fi
+    if $has_shadow && ! $shadow_active; then
         systemctl stop shadowtls-snell || die "恢复 ShadowTLS 原停止状态失败"
     fi
-    if [ "$proto" = snell ] && [ -f "$SYSTEMD_DIR/shadowtls-snell.service" ] && ! $shadow_enabled; then
-        systemctl disable shadowtls-snell >/dev/null || die "恢复 ShadowTLS 原禁用状态失败"
-    fi
-    if [ "$proto" = hy2 ] && [ "${hop:-0}" -ge 3 ] 2>/dev/null; then
+    if ! $was_active; then systemctl stop "$svc" || die "恢复原停止状态失败"; fi
+    if [ "${hop:-0}" -ge 3 ] 2>/dev/null; then
         if ! $hop_active; then systemctl stop pd-hy2-hop || die "恢复 HY2 hop 原停止状态失败"; fi
         if ! $hop_enabled; then systemctl disable pd-hy2-hop >/dev/null || die "恢复 HY2 hop 原禁用状态失败"; fi
     fi
-    info "$name 升级完成"
 }
 
 restart_service() {
@@ -3747,6 +4089,7 @@ restart_service() {
     if ! state_installed "$key"; then
         die "$(pname "$proto") 未安装"
     fi
+    [ "$proto" != hy2 ] || hy2_hop_preflight || return 1
     info "重启 $(pname "$proto") ..."
     systemctl restart "$svc" || die "重启失败: journalctl -u $svc -n 20"
     # Snell + ShadowTLS: Requires= 只传播 stop 不传播 start
@@ -3780,7 +4123,7 @@ stop_service() {
         systemctl stop shadowtls-snell || { err "ShadowTLS 停止失败"; failed=1; }
     fi
     if [ "$proto" = "hy2" ]; then
-        clear_hy2_hop_rules || failed=1
+        clear_hy2_hop_rules || return 1
     fi
     systemctl stop "$svc" || { err "$(pname "$proto") 停止失败"; failed=1; }
     if systemctl is-active --quiet "$svc" 2>/dev/null; then
@@ -3807,6 +4150,7 @@ start_service() {
     if ! state_installed "$key"; then
         die "$(pname "$proto") 未安装"
     fi
+    [ "$proto" != hy2 ] || hy2_hop_preflight || return 1
     info "启动 $(pname "$proto") ..."
     systemctl start "$svc" || die "启动失败: journalctl -u $svc -n 20"
     # Snell + ShadowTLS: Requires= 只传播 stop 不传播 start
@@ -4763,25 +5107,50 @@ enable_bbrv3_kernel() {
 
 fetch_self_update() {
     local dest="$1"
-    validate_https_url "$SCRIPT_URL" || return 1
+    validate_https_url "$SCRIPT_URL" 2>/dev/null || { err "管理脚本下载地址必须使用 HTTPS"; return 1; }
     if [ "$SCRIPT_URL" != "$DEFAULT_SCRIPT_URL" ] && [ -z "${PD_SCRIPT_SHA256:-}" ]; then
         err "自定义 PD_SCRIPT_URL 必须同时设置 PD_SCRIPT_SHA256，拒绝静默信任"
         return 1
     fi
-    curl_https -fsSL --retry 3 --connect-timeout 15 --max-time 120 "$SCRIPT_URL" -o "$dest" || return 1
+    curl_https -fsSL --retry 3 --connect-timeout 15 --max-time 120 "$SCRIPT_URL" -o "$dest" 2>/dev/null \
+        || { err "管理脚本下载失败，请检查网络和下载源"; return 1; }
     if [ -n "${PD_SCRIPT_SHA256:-}" ]; then
         verify_expected_sha256 "$dest" "$PD_SCRIPT_SHA256" "PD-proxy 自更新脚本" || return 1
     elif [ "${PD_STRICT_CHECKSUM:-0}" = 1 ]; then
         err "自更新脚本没有 PD_SCRIPT_SHA256；严格模式拒绝继续"
         return 1
-    else
-        warn "官方 raw 自更新脚本没有独立摘要；已完成 HTTPS 与 bash -n 校验。可设置 PD_SCRIPT_SHA256 固定内容"
     fi
 }
+
+download_manager_candidate() {
+    local file="$1" version
+    fetch_self_update "$file" || return 1
+    [ -s "$file" ] || { err "下载的管理脚本为空"; return 1; }
+    version=$(script_file_version "$file") || { err "管理脚本版本声明缺失、重复或格式无效"; return 1; }
+    bash -n "$file" 2>/dev/null || { err "管理脚本语法校验失败"; return 1; }
+    # 空脚本和在完整函数处被截断的脚本也可以通过 bash -n。
+    awk '
+        NR == 1 && /^#!\/(usr\/bin\/env |bin\/)bash$/ { shell=1 }
+        /^# PD-proxy / { project=1 }
+        /^self_install\(\) *\{/ { installer=1 }
+        /^cli_dispatch\(\) *\{/ { cli=1 }
+        NF { last=$0 }
+        END { exit !(shell && project && installer && cli && last == "menu_main") }
+    ' "$file" || { err "下载内容缺少 PD-proxy 入口或脚本不完整"; return 1; }
+    printf '%s\n' "$version"
+}
+
+manager_latest_version() (
+    local tmp_pd
+    mktemp_pd tmp_pd
+    trap 'rm -f -- "$tmp_pd"' EXIT
+    download_manager_candidate "$tmp_pd"
+)
 
 atomic_install_script() {
     local source="$1" target="$BASE_DIR/install.sh" tmp
     [ ! -L "$target" ] || { err "拒绝覆盖符号链接脚本: $target"; return 1; }
+    [ ! -e "$target" ] || [ -f "$target" ] || { err "管理脚本目标不是普通文件"; return 1; }
     tmp=$(mktemp "$BASE_DIR/.install.sh.XXXXXX") || return 1
     cp "$source" "$tmp" || { rm -f "$tmp"; return 1; }
     chmod 755 "$tmp" || { rm -f "$tmp"; return 1; }
@@ -4790,96 +5159,66 @@ atomic_install_script() {
 }
 
 self_install() {
+    local source_path="${BASH_SOURCE[0]}" target="$BASE_DIR/install.sh" tmp_pd
+    local installed_ver="" candidate_ver="$VERSION" order="" downloaded=false
     assert_base_dir_safe || return 1
-    mkdir -p "$BASE_DIR" || return 1
-    chmod 755 "$BASE_DIR" || return 1
-    [ "$(id -u)" != 0 ] || chown root:root "$BASE_DIR" || return 1
-    printf '%s\n' "PD-proxy owned resource" | atomic_write_file "$BASE_DIR/.pd-proxy-owned" 600 || return 1
     if [ -L "$INSTALLED_BIN" ]; then
-        [ "$(readlink "$INSTALLED_BIN")" = "$BASE_DIR/install.sh" ] \
+        [ "$(readlink "$INSTALLED_BIN")" = "$target" ] \
             || { err "pd 入口指向未知目标，拒绝覆盖: $INSTALLED_BIN"; return 1; }
     elif [ -e "$INSTALLED_BIN" ]; then
         err "pd 入口已存在且非本脚本符号链接，拒绝覆盖: $INSTALLED_BIN"
         return 1
     fi
-    # 直接运行修复版时，优先安装当前脚本，避免后续 pd 命令回退到 GitHub 原版。
-    local source_path="${BASH_SOURCE[0]}"
-    local source_is_file=false
-    case "$source_path" in
-        ""|bash|-|pd) ;;
-        /dev/fd/*|/proc/*/fd/*) ;;
-        *) [ -r "$source_path" ] && source_is_file=true ;;
-    esac
-    local install_from_url=false
-    [ -n "${SCRIPT_URL:-}" ] && install_from_url=true
-    if [ "${PD_UPDATE:-}" = "1" ]; then
-        if $install_from_url; then
-            local tmp_pd
-            mktemp_pd tmp_pd
-            fetch_self_update "$tmp_pd" || {
-                rm -f "$tmp_pd"
-                warn "无法从 SCRIPT_URL 同步脚本: $SCRIPT_URL"
-                return 1
-            }
-            bash -n "$tmp_pd" 2>/dev/null || {
-                rm -f "$tmp_pd"
-                warn "下载到的脚本语法校验失败，已保留当前版本"
-                return 1
-            }
-            if downloaded_script_is_older "$tmp_pd"; then
-                local remote_ver
-                remote_ver=$(script_file_version "$tmp_pd")
-                rm -f "$tmp_pd"
-                warn "远端脚本版本 $remote_ver 低于当前 $VERSION，已拒绝降级"
-                return 1
-            fi
-            atomic_install_script "$tmp_pd" || return 1
-        elif $source_is_file; then
-            local src_path dst_path
-            src_path=$(readlink -f "$source_path" 2>/dev/null || echo "$source_path")
-            dst_path=$(readlink -f "$BASE_DIR/install.sh" 2>/dev/null || echo "")
-            if [ "$src_path" != "$dst_path" ]; then
-                atomic_install_script "$source_path" || return 1
-            fi
-        elif [ ! -f "$BASE_DIR/install.sh" ]; then
-            warn "找不到当前脚本文件，无法刷新 /opt/pd/install.sh"
-            return 1
-        fi
-    elif $source_is_file; then
-        local src_path dst_path
-        src_path=$(readlink -f "$source_path" 2>/dev/null || echo "$source_path")
-        dst_path=$(readlink -f "$BASE_DIR/install.sh" 2>/dev/null || echo "")
-        if [ "$src_path" != "$dst_path" ]; then
-            atomic_install_script "$source_path" || return 1
-        fi
-    elif $install_from_url; then
-        local tmp_pd
-        mktemp_pd tmp_pd
-        fetch_self_update "$tmp_pd" || {
-            rm -f "$tmp_pd"
-            warn "无法从 SCRIPT_URL 同步脚本: $SCRIPT_URL"
-            return 1
-        }
-        bash -n "$tmp_pd" 2>/dev/null || {
-            rm -f "$tmp_pd"
-            warn "下载到的脚本语法校验失败，无法持久化 pd 命令"
-            return 1
-        }
-        if downloaded_script_is_older "$tmp_pd"; then
-            local remote_ver
-            remote_ver=$(script_file_version "$tmp_pd")
-            rm -f "$tmp_pd"
-            warn "远端脚本版本 $remote_ver 低于当前 $VERSION，已拒绝降级"
-            return 1
-        fi
-        atomic_install_script "$tmp_pd" || return 1
-    elif [ ! -f "$BASE_DIR/install.sh" ]; then
-            warn "当前脚本不是文件，无法持久化 pd 命令；请设置 PD_SCRIPT_URL 或下载后运行"
-            return 1
+    [ ! -L "$target" ] || { err "拒绝覆盖符号链接脚本: $target"; return 1; }
+    [ ! -e "$target" ] || [ -f "$target" ] || { err "管理脚本目标不是普通文件"; return 1; }
+    if [ -f "$target" ]; then
+        # 以锁内实际版本为准，避免旧菜单会话覆盖刚刚完成的更新。
+        installed_ver=$(script_file_version "$target") || { err "无法确认已安装管理脚本版本，拒绝覆盖"; return 1; }
     fi
-    chmod 755 "$BASE_DIR/install.sh" || return 1
-    [ "$(id -u)" != 0 ] || chown root:root "$BASE_DIR/install.sh" || return 1
-    [ -L "$INSTALLED_BIN" ] || ln -s "$BASE_DIR/install.sh" "$INSTALLED_BIN" || return 1
+
+    case "$source_path" in
+        ""|bash|-|pd|/dev/fd/*|/proc/*/fd/*) source_path="" ;;
+    esac
+    if [ "${PD_UPDATE:-0}" = 1 ] || [ ! -f "$source_path" ]; then
+        mktemp_pd tmp_pd
+        candidate_ver=$(download_manager_candidate "$tmp_pd") || return 1
+        if [ -n "${PD_EXPECTED_MANAGER_VERSION:-}" ] && [ "$candidate_ver" != "$PD_EXPECTED_MANAGER_VERSION" ]; then
+            err "管理脚本目标版本已变化，请重新检查更新并确认"
+            return 1
+        fi
+        source_path="$tmp_pd"
+        downloaded=true
+    fi
+    order=$(update_version_order "${installed_ver:-$VERSION}" "$candidate_ver") || return 1
+    if [ "$order" = older ]; then
+        err "管理脚本 v$candidate_ver 低于当前 v${installed_ver:-$VERSION}，拒绝降级"
+        return 1
+    fi
+    if [ -n "$installed_ver" ] && [ "$order" = same ] && [ -L "$INSTALLED_BIN" ] && [ -x "$target" ]; then
+        if [ "${PD_UPDATE:-0}" = 1 ]; then info "PD 管理脚本已是 v${installed_ver}，跳过更新"; fi
+        return 0
+    fi
+
+    mkdir -p "$BASE_DIR" || return 1
+    chmod 755 "$BASE_DIR" || return 1
+    [ "$(id -u)" != 0 ] || chown root:root "$BASE_DIR" || return 1
+    printf '%s\n' "PD-proxy owned resource" | atomic_write_file "$BASE_DIR/.pd-proxy-owned" 600 || return 1
+    if [ -z "$installed_ver" ] || [ "$order" = newer ]; then
+        if $downloaded && [ -z "${PD_SCRIPT_SHA256:-}" ]; then
+            warn "官方管理脚本已通过 HTTPS、结构和语法校验，可设置 PD_SCRIPT_SHA256 固定内容"
+        fi
+        atomic_install_script "$source_path" || return 1
+    else
+        chmod 755 "$target" || return 1
+        [ "$(id -u)" != 0 ] || chown root:root "$target" || return 1
+    fi
+    [ -L "$INSTALLED_BIN" ] || ln -s "$target" "$INSTALLED_BIN" || return 1
+    if [ "${PD_UPDATE:-0}" = 1 ]; then
+        if [ -n "$installed_ver" ] && [ "$order" = newer ]; then
+            record_update manager "$installed_ver" "$candidate_ver"
+        fi
+        info "PD 管理脚本当前版本 v$candidate_ver"
+    fi
 }
 
 # ============================================================
@@ -5549,6 +5888,10 @@ remove_all() {
         for entry in "$BASE_DIR"/* "$BASE_DIR"/.[!.]* "$BASE_DIR"/..?*; do
             [ -e "$entry" ] || continue
             case "$(basename "$entry")" in
+                update-history)
+                    [ ! -L "$entry" ] && [ -f "$entry" ] && [ "$(head -n 1 "$entry")" = '# PD-proxy update history' ] \
+                        || { err "无法确认更新历史文件所有权"; return 1; }
+                    rm -f "$entry" || return 1 ;;
                 state|install.sh|export.conf|.pd-proxy-owned|.snell-version-*|.snell-v4-version-*) rm -f "$entry" || return 1 ;;
                 *) err "状态目录含未知资源，拒绝递归删除: $entry"; return 1 ;;
             esac
@@ -5755,15 +6098,18 @@ doctor_protocol() {
         fi
     fi
     if [ "$proto" = hy2 ]; then
-        local hop end
+        local hop
         hop=$(state_get hy2 hop 2>/dev/null || true)
         if [ "${hop:-0}" -ge 3 ] 2>/dev/null; then
-            end=$((port + hop - 1))
-            if systemctl is-active --quiet pd-hy2-hop 2>/dev/null && command -v nft >/dev/null 2>&1 \
-                && nft list table inet pd_hy2_hop 2>/dev/null | tr '\n' ' ' | grep -Eq "udp dport ${port}-${end} redirect to :${port}([ ;]|$)"; then
-                doctor_add hy2.hop ok "HY2 hop unit 与 nft 范围一致"
+            if systemctl is-active --quiet pd-hy2-hop 2>/dev/null && hy2_hop_preflight 2>/dev/null \
+                && [ "${_HY2_HOP_PRESENT:-0}" = 1 ]; then
+                if grep -q '^ExecStop=-' "$SYSTEMD_DIR/pd-hy2-hop.service"; then
+                    doctor_add hy2.hop warn "旧版 HY2 跳跃表符合记录，可在维护窗口用 pd --restart hy2 启用规则保护"
+                else
+                    doctor_add hy2.hop ok "HY2 跳跃服务、规则所有权与端口范围一致"
+                fi
             else
-                doctor_add hy2.hop fail "HY2 hop unit/nft 与状态不一致"
+                doctor_add hy2.hop fail "HY2 跳跃服务、规则所有权或端口范围无法确认"
             fi
         fi
     fi
@@ -5895,6 +6241,7 @@ pd_static_self_test() {
         hy2_get_version hy2_download hy2_configure hy2_output validate_hy2_hop \
         vless_get_version vless_download vless_configure vless_output \
         anytls_backend anytls_get_version anytls_download anytls_configure anytls_service_args anytls_output \
+        check_updates inspect_update menu_update_center manager_latest_version stage_protocol_binary shadowtls_installed_version \
         doctor_run doctor_protocol doctor_protocol_extra; do
         if ! declare -F "$fn" >/dev/null 2>&1; then
             err "self-test: 缺少函数 $fn"
@@ -6131,6 +6478,8 @@ menu_anytls_config() {
     return 0
 }
 menu_install() {
+    local cc proto
+    local -a protocols=(snell hy2 vless anytls)
     echo -e "  ${MAGENTA}安装协议${RESET}"
     echo -e "  [1] ${GREEN}Snell${RESET}           ${DIM}v4 / v5 / v6${RESET}     "
     echo -e "  [2] ${GREEN}Hysteria2${RESET}       ${DIM}Surge + SR${RESET}       "
@@ -6140,6 +6489,11 @@ menu_install() {
     echo ""
     echo -ne "  选择: "
     menu_choice cc "1 2 3 4 B" "" || return $?
+    proto="${protocols[$((cc - 1))]}"
+    if state_installed "$proto"; then
+        info "$(pname "$proto") 已安装，请从管理协议修改配置，或从更新中心升级"
+        return 0
+    fi
     case "$cc" in
         1) menu_snell_config || return $? ;;
         2) menu_hy2_config || return $? ;;
@@ -6164,7 +6518,7 @@ menu_protocol_manage_generic() {
         echo -ne "  选择: "; menu_choice cc "1 2 3 4 5 6 7 B" "" || return $?
         case "$cc" in
             1) menu_action show_config_only "$proto" ;;
-            2) menu_action run_write_locked upgrade_protocol "$proto" ;;
+            2) menu_action menu_confirm_update "$proto" ;;
             3) menu_action run_write_locked restart_service "$proto" ;;
             4) menu_action run_write_locked stop_service "$proto" ;;
             5) menu_action run_write_locked start_service "$proto" ;;
@@ -6202,7 +6556,7 @@ menu_snell_manage() {
             5)
                 echo -ne "  确认关闭ShadowTLS并恢复普通Snell？输入yes: "; read -r confirm
                 if [ "$confirm" = yes ]; then menu_action run_write_locked snell_disable_shadowtls; else info "已取消"; fi ;;
-            6) menu_action run_write_locked upgrade_protocol snell ;;
+            6) menu_action menu_confirm_update snell ;;
             7) menu_action run_write_locked restart_service snell ;;
             8)
                 if systemctl is-active --quiet snell 2>/dev/null; then
@@ -6396,6 +6750,74 @@ menu_system() {
 }
 
 
+menu_confirm_update() {
+    local component="$1" offer="${2:-}" current target channel name answer
+    if [ -z "$offer" ]; then
+        _PD_VERSION_QUERY=1 inspect_update "$component" || { err "${UPDATE_NAME}：${UPDATE_HINT}"; return 1; }
+        if [ "$UPDATE_STATUS" != newer ]; then display_update; return 0; fi
+        offer="$UPDATE_CURRENT|$UPDATE_TARGET|$UPDATE_CHANNEL|$UPDATE_NAME"
+    fi
+    IFS='|' read -r current target channel name <<< "$offer"
+    title "更新 $name"
+    printf '  当前 v%s → 目标 v%s（%s）\n' "${current#v}" "${target#v}" "$channel"
+    if [ "$component" = manager ]; then
+        echo '  只替换管理脚本，代理服务继续运行。'
+    else
+        echo '  保留端口、配置和凭据。切换失败将尝试自动回滚。'
+        case "$component" in
+            snell)
+                if [ -f "$SYSTEMD_DIR/shadowtls-snell.service" ]; then
+                    echo '  Snell 与前置 ShadowTLS 会短暂中断，只替换 Snell 程序。'
+                else
+                    echo '  Snell 会短暂中断。'
+                fi ;;
+            shadowtls) echo '  只切换 ShadowTLS，前端连接会中断。需要 Snell 正在运行。' ;;
+            hy2) echo '  Hysteria2 会短暂中断，已启用的跳跃规则会重新加载。' ;;
+            *) printf '  %s 会短暂中断。\n' "$name" ;;
+        esac
+    fi
+    printf '  确认更新？[y/N] '
+    menu_choice answer "y Y n N B" N || return $?
+    case "$answer" in y|Y) ;; *) _PD_MENU_CANCELLED=1; return 2 ;; esac
+    if [ "$component" = manager ]; then
+        PD_UPDATE=1 PD_EXPECTED_MANAGER_VERSION="$target" run_write_locked self_install || return $?
+        info "请重新运行 sudo pd 打开新版菜单"
+        exit 0
+    fi
+    run_write_locked upgrade_protocol "$component" "$offer"
+}
+
+menu_update_center() {
+    local cc refresh=1
+    local -a update_choices=() update_offers=() update_rows=()
+    while true; do
+        if [ "$refresh" = 1 ]; then
+            check_updates menu || warn "部分版本未能确认，其他组件可单独更新"
+            refresh=0
+        else
+            title "更新中心 · 上次检查结果"
+            printf '%s\n' "${update_rows[@]}"
+        fi
+        printf '\n上次更新（UTC）  '
+        show_update_history 1
+        echo '  [1] 重新检查  [H] 更新历史'
+        echo '  [B] 返回      [Q] 退出'
+        printf '  输入可更新组件的编号，确认后执行: '
+        menu_choice cc "1 2 3 4 5 6 7 h H B" || return $?
+        case "$cc" in
+            1) refresh=1 ;;
+            H|h) title '最近 50 次成功更新（UTC）'; show_update_history; menu_pause ;;
+            *)
+                if [ -n "${update_offers[$cc]:-}" ]; then
+                    menu_action menu_confirm_update "${update_choices[$cc]}" "${update_offers[$cc]}"
+                    [ "${_PD_MENU_CANCELLED:-0}" = 1 ] || refresh=1
+                else
+                    warn "该编号没有可执行的更新"
+                fi ;;
+        esac
+    done
+}
+
 menu_main() {
     local cc
     while true; do
@@ -6404,7 +6826,7 @@ menu_main() {
         echo '  [2] 管理协议'
         echo '  [3] 端口转发'
         echo '  [4] 诊断与系统工具'
-        echo '  [5] 更新 PD 管理脚本'
+        echo '  [5] 更新中心'
         echo '  [Q] 退出'
         printf '  选择: '
         menu_choice cc "1 2 3 4 5" || break
@@ -6413,7 +6835,7 @@ menu_main() {
             2) while menu_manage; do :; done ;;
             3) menu_forwarding || true ;;
             4) while menu_system; do :; done ;;
-            5) PD_UPDATE=1 menu_action run_write_locked self_install ;;
+            5) menu_update_center || true ;;
         esac
     done
 }
@@ -6437,7 +6859,7 @@ validate_cli_arity() {
     case "$action" in
         --install|-i|--uninstall|-r|--upgrade|-u|--restart|--stop|--start|--log|-l|--config|-c)
             [ "$#" -eq 2 ] || cli_usage_error "$action 需要且只接受一个协议参数" ;;
-        --config-all|--show|--status|-s|--export|--bbr|--bbrv3|--update|--self-test)
+        --config-all|--show|--status|-s|--export|--bbr|--bbrv3|--check-update|--update|--self-test)
             [ "$#" -eq 1 ] || cli_usage_error "$action 不接受额外参数" ;;
         --doctor)
             [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && [ "${2:-}" = --json ]; } \
@@ -6482,9 +6904,10 @@ cli_dispatch() {
             proto=$(resolve_proto "$proto") || die "未知协议: $proto"
             run_write_locked uninstall_protocol "$proto" ;;
         upgrade)
-            [ -z "$proto" ] && die "用法: pd --upgrade <snell|hy2|vless|anytls>"
-            check_root; detect_os; detect_arch; get_ip
-            proto=$(resolve_proto "$proto") || die "未知协议: $proto"
+            check_root; detect_os; detect_arch
+            if [ "$proto" != shadowtls ]; then
+                proto=$(resolve_proto "$proto") || die "升级组件应为 snell、shadowtls、hy2、vless 或 anytls"
+            fi
             run_write_locked upgrade_protocol "$proto" ;;
         restart)
             [ -z "$proto" ] && die "用法: pd --restart <snell|hy2|vless|anytls>"
@@ -6549,9 +6972,10 @@ case "${1:-}" in
         check_root; detect_os; run_write_locked enable_bbr; exit $? ;;
     --bbrv3)
         check_root; detect_os; detect_arch; run_write_locked enable_bbrv3_kernel; exit $? ;;
+    --check-update)
+        detect_arch; check_updates; exit $? ;;
     --update)
-        check_root; PD_UPDATE=1 run_write_locked self_install
-        info "PD 管理脚本已更新"; exit 0 ;;
+        check_root; PD_UPDATE=1 run_write_locked self_install; exit $? ;;
     --remove-all)
         check_root; [ "${2:-}" = "--yes" ] && PD_YES=1; run_write_locked remove_all; exit $? ;;
 esac

@@ -3,13 +3,13 @@
 > 一个 `pd` 命令，部署和管理 Snell、Hysteria2、VLESS Reality、AnyTLS 与独立 IPv4 端口转发。
 
 <p>
-  <kbd>v4.2.1</kbd>
+  <kbd>v4.2.2</kbd>
   <kbd>Debian / Ubuntu</kbd>
   <kbd>amd64 / arm64</kbd>
   <kbd>Surge / Shadowrocket</kbd>
 </p>
 
-[快速开始](#快速开始) · [支持协议](#支持协议) · [常用命令](#常用命令) · [部署示例](#部署示例) · [端口转发](#ipv4-单端口转发) · [旧版更新](#旧版无中断更新) · [故障诊断](#故障诊断)
+[快速开始](#快速开始) · [更新中心](#更新中心) · [支持协议](#支持协议) · [常用命令](#常用命令) · [部署示例](#部署示例) · [端口转发](#ipv4-单端口转发) · [旧版更新](#旧版无中断更新) · [故障诊断](#故障诊断)
 
 ---
 
@@ -73,7 +73,7 @@ sudo bash install.sh --install vless
 sudo bash install.sh --install anytls
 ```
 
-环境变量必须与 `--install <协议>` 同时使用，单独设置变量不会开始安装。
+首次安装时，将安装选项和 `--install <协议>` 一起使用。对已安装的协议重复执行安装命令会保留原版本和配置。显式指定 `PD_SNELL_MODE=shadowtls` 或 `standard` 可以切换现有 Snell 的 ShadowTLS 模式。
 
 选择 Snell 大版本：
 
@@ -86,7 +86,7 @@ sudo env PD_SNELL_MAJOR=6 PD_SNELL_V6_MODE=unshaped \
 
 未设置 `PD_SNELL_MAJOR` 时默认安装 v5。脚本优先从 Snell 官方英文发布说明中的真实下载资产解析所选大版本最新版；无法读取时再探测下载源，最后才使用上次成功缓存。要求官方最新版检测失败时直接停止，可设置 `PD_STRICT_LATEST=1`；需要固定具体版本时使用 `PD_SNELL_VERSION=vX.Y.Z`。
 
-本版改动与升级注意事项见 [v4.2.1 发布说明](RELEASE_NOTES.md)。
+本版改动与升级注意事项见 [v4.2.2 发布说明](RELEASE_NOTES.md)。
 
 ## 交互界面
 
@@ -94,7 +94,30 @@ sudo env PD_SNELL_MAJOR=6 PD_SNELL_V6_MODE=unshaped \
 
 菜单支持 `B` 返回、`Q` 退出；有默认值的选项可直接回车。无效编号会重新提示，端口、域名和转发字段输错后只重填当前项，保留其他输入。交互操作结束后等待回车，再返回菜单；命令行调用不增加等待。
 
-“更新 PD 管理脚本”对应 `pd --update`；协议菜单中的“升级服务端”对应 `pd --upgrade <协议>`。只读诊断位于“诊断与系统工具 → 只读诊断”。取消、执行失败和回滚结果分别提示；失败后可按提示运行 `pd --doctor`。
+在“管理协议”里选择“升级服务端”也会先显示版本和影响，等待确认。只读诊断位于“诊断与系统工具 → 只读诊断”。
+
+## 更新中心
+
+运行 `sudo pd`，选择 **[5] 更新中心**。进入后只检查版本。选择带编号的可更新组件，查看当前版本、目标版本、发布类型和预计中断范围。输入 `y` 确认，直接回车取消。`1` 重新检查，`H` 查看最近 50 次成功更新，`B` 返回。
+
+如果只想知道有没有新版，运行 `sudo pd --check-update`。它按组件显示查询结果，无需停服。部分来源无法访问时，其他结果仍会显示，命令返回非零。服务端版本来自本机安装记录，ShadowTLS 通过已安装的程序查询版本。首次安装前的组件显示为“未安装”。
+
+**命令行会直接执行指定操作**，请选择需要的一行。更新中心会在执行前再次核对目标版本。
+
+| 需要更新的内容 | 命令 | 对正在运行的服务的影响 |
+|---|---|---|
+| PD 管理脚本和菜单 | `sudo pd --update` | 代理继续运行。更新后重新打开 `sudo pd` |
+| Snell | `sudo pd --upgrade snell` | 仅升级当前大版本内的 Snell。已启用的 ShadowTLS 前端会随 Snell 短暂中断 |
+| ShadowTLS | `sudo pd --upgrade shadowtls` | 只替换 ShadowTLS 程序。需要 Snell 正在运行，前端连接会中断 |
+| Hysteria2 | `sudo pd --upgrade hy2` | 短暂中断 Hysteria2，重新加载已启用的跳跃规则 |
+| VLESS Reality | `sudo pd --upgrade vless` | 短暂中断 Xray |
+| AnyTLS | `sudo pd --upgrade anytls` | 短暂中断当前的 sing-box 或 anytls-go 后端 |
+
+例如，已在用 Snell v6 + ShadowTLS 时，更新菜单只需执行第一行。Snell 和 ShadowTLS 各有独立版本，可以单独升级。ShadowTLS 的程序版本与握手模式 v2/v3 分开管理。
+
+- Snell v6 允许 Beta、RC。脚本会识别发布说明和版本后缀。只有数字版本号、缺少明确发布标注时，v6 显示“发布类型待确认”。检查和升级需要能确认官方版本，或显式指定 `PD_SNELL_VERSION`。首次安装仍支持下载源探测和缓存回退。
+- 版本相同会跳过，目标更旧会拒绝降级。执行升级前先下载并校验候选程序，备份完成后切换。启动、端口或监听地址族验证失败时自动尝试回滚。生产验收仍需真实客户端握手或代理请求。
+- 历史记录位于 `/opt/pd/update-history`，只记录成功更新的 UTC 时间、组件和版本变化。安装前及旧版的历史不会补录。
 
 ## 常用命令
 
@@ -106,7 +129,8 @@ sudo env PD_SNELL_MAJOR=6 PD_SNELL_V6_MODE=unshaped \
 | `pd --config <协议>` | 显示单协议配置 | 建议 Root |
 | `pd --config-all` | 显示全部配置 | 建议 Root |
 | `pd --install <协议>` | 安装协议 | Root |
-| `pd --upgrade <协议>` | 升级协议服务端程序 | Root |
+| `pd --check-update` | 只检查管理脚本与已安装组件版本 | 建议 Root |
+| `pd --upgrade <组件>` | 升级 snell、shadowtls、hy2、vless 或 anytls | Root |
 | `pd --update` | 只更新管理脚本 | Root |
 | `pd --restart <协议>` | 重启并验证服务 | Root |
 | `pd --stop <协议>` / `pd --start <协议>` | 停止 / 启动服务 | Root |
@@ -137,6 +161,8 @@ sudo env PD_SNELL_MODE=shadowtls \
 Snell v6 的 Surge 配置会按服务端模式输出 `mode=unshaped` 或 `mode=unsafe-raw`；启用 ShadowTLS 时自动使用 `unsafe-raw`，关闭后恢复切换前模式。
 
 ### Hysteria2 端口跳跃
+
+新生成的跳跃服务会核对整张 `inet pd_hy2_hop` 表，发现外来规则或查询失败时拒绝修改。旧节点更新管理脚本后可用 `sudo pd --doctor` 检查迁移提示。需要迁移时，在获准的维护窗口运行 `sudo pd --restart hy2`，期间 Hysteria2 会短暂中断。只有能核实旧版所有权、服务定义、规则文件和运行规则时才可迁移。
 
 Surge 使用官方 `port-hopping=` 参数；分享 URI 会携带完整跳跃端口范围。
 
@@ -213,6 +239,8 @@ sudo pd
 > `pd --update` 仍只替换管理脚本，不重写现有转发执行脚本、不重启服务。已有转发需在单独批准的维护操作中，通过“端口转发 → 检查并修复规则”重新生成执行脚本后，systemd 路径才获得本次保护；该操作会重新加载转发规则。
 
 ## 旧版无中断更新
+
+已安装 v4.2.1 的节点可以在 v4.2.2 合入默认更新源后执行 `sudo pd --update`，然后通过 `pd --version` 确认管理脚本版本，再运行 `sudo pd --check-update`。旧版的转发和端口跳跃执行脚本需按各自的维护步骤迁移。
 
 v3.7.x / v3.8.x / v3.9.x 已安装节点不需要重装协议。只替换管理脚本即可：
 
