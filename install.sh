@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-# PD-proxy — 多协议代理一键部署脚本 v4.2.9
+# PD-proxy — 多协议代理一键部署脚本 v4.3.0
 # 协议: Snell v4/v5/v6（ShadowTLS 可选）| Hysteria2 | VLESS Reality
 # 仓库: https://github.com/DDIPP1005/PD-proxy
 # ============================================================
@@ -13,7 +13,7 @@ umask 077
 # bash 4.0+ 必需（关联数组）
 [ "${BASH_VERSINFO[0]:-0}" -ge 4 ] || { echo "需要 Bash 4.0+（Debian/Ubuntu 默认满足；macOS /bin/bash 3.2 不支持），当前: ${BASH_VERSION:-unknown}" >&2; exit 1; }
 
-VERSION="4.2.9"
+VERSION="4.3.0"
 DEFAULT_SCRIPT_URL="https://raw.githubusercontent.com/DDIPP1005/PD-proxy/main/install.sh"
 SCRIPT_URL="${PD_SCRIPT_URL:-$DEFAULT_SCRIPT_URL}"
 _PD_SCRIPT_SOURCE="${BASH_SOURCE[0]}"
@@ -46,13 +46,13 @@ PD-proxy v${VERSION} — 多协议代理一键部署
   pd --config-all          全部配置  pd --export   导出
   pd --status              本地状态（不查公网 IP）  pd --show  详情
   pd --doctor [--json]     只读诊断（不代表真实客户端验收）
-  pd --bbr                 开启BBR  pd --bbrv3     BBRv3内核
   pd --update              只更新管理脚本，代理服务继续运行
-  pd --remove-all [--yes]  卸载全部（发现未纳入管理的旧协议时保留资源并退出）
+  pd --remove-all [--yes]  预检并卸载协议、转发和管理脚本（--yes 免确认）
   pd --self-test          只读静态自检（上线前建议运行）
   交互菜单 → 端口转发     IPv4 / IPv6 / 域名，单端口或端口段，TCP / UDP / TCP+UDP
   pd --forward-refresh     仅刷新转发目标域名（需要 root）
-  交互菜单 → 更新中心     查看版本、确认升级、查看更新历史
+  交互菜单 → 更新中心     R 重新检查，F 重试失败项，H 更新历史
+  交互菜单 → 卸载管理     预览并确认卸载单个协议、清空转发或完全卸载
   终端自动适配宽度，NO_COLOR=1 可关闭颜色
 
 协议: snell (Snell v4/v5/v6；ShadowTLS 可选且可后续启用/关闭) | hy2 | vless
@@ -60,9 +60,9 @@ PD-proxy v${VERSION} — 多协议代理一键部署
 Snell 仅在当前大版本内升级，v6 允许 Beta/RC。服务端升级可能中断连接。
 协议回滚不完整时保留受保护的备份，请按提示先检查恢复情况。
 重复安装默认保留现有配置和版本。切换 ShadowTLS 请用 Snell 管理菜单。
-Snell v6 直连时可在 Snell 深入管理 [11] 切换 default / unshaped，确认后只重启 Snell。
+Snell v6 直连时可在 Snell 管理 [2] 切换 default / unshaped，确认后只重启 Snell。
 Snell v6 新启用 ShadowTLS 时使用 unshaped（保留加密）。旧 unsafe-raw 节点可在
-Snell 深入管理中选择 [11] 迁移，成功后需同步修改客户端模式。
+Snell 管理中选择 [7] 迁移，成功后需同步修改客户端模式。
 
 增强选项(环境变量):
   PD_SNELL_MAJOR=4|5|6  PD_SNELL_MODE=shadowtls  PD_SNELL_TLS_VERSION=v3
@@ -70,9 +70,8 @@ Snell 深入管理中选择 [11] 迁移，成功后需同步修改客户端模�
   PD_SNELL_PORT=12345  PD_HY2_PORT=23456  PD_VLESS_PORT=34567
   PD_VLESS_DEST=host:443  PD_VLESS_SNI=域名（默认目标域名，多项用逗号分隔，首项用于客户端）
   PD_VLESS_FP=chrome|firefox|safari|ios|randomized  传输仅支持 TCP + REALITY + Vision
-  协议管理 → VLESS [8] 修改目标、SNI 或指纹。目标变更前检查 TLS 1.3、证书和 HTTP/2。
+  管理协议 → VLESS [2] 修改目标、SNI 或指纹。目标变更前检查 TLS 1.3、证书和 HTTP/2。
   PD_SNELL_MANUAL_TIMEOUT=6  PD_SNELL_PROBE_PARALLEL=12  PD_SNELL_VERSION=v6.0.0rc
-  PD_BBR_BANDWIDTH=1000  PD_BBR_REGION=asia
   PD_LISTEN_FAMILY=auto  PD_PUBLIC_HOST=proxy.example.com
   PD_PUBLIC_IPV4=203.0.113.10  PD_PUBLIC_IPV6=2001:db8::10
   PD_STRICT_CHECKSUM=1  PD_SCRIPT_SHA256=<64位十六进制摘要>
@@ -115,7 +114,6 @@ STATE_FILE="${PD_STATE_FILE:-$BASE_DIR/state}"
 INSTALLED_BIN="${PD_INSTALLED_BIN:-/usr/local/bin/pd}"
 SYSTEMD_DIR="${PD_SYSTEMD_DIR:-/etc/systemd/system}"
 LOCK_FILE="${PD_LOCK_FILE:-/run/lock/pd-proxy.lock}"
-SPEEDTEST_BIN="${PD_SPEEDTEST_BIN:-/usr/local/bin/speedtest}"
 
 # 日志函数必须在锁之前定义；锁失败路径也会使用 die。
 info()  { echo -e "${GREEN}[✓]${RESET} $*"; }
@@ -346,7 +344,7 @@ write_lock_release() {
 write_worker_operation_allowed() {
     case "$1" in
         snell_migrate_shadowtls_mode|snell_switch_direct_mode|vless_reconfigure) return 0 ;;
-        self_install|install_protocol|uninstall_protocol|upgrade_protocol|restart_service|stop_service|start_service|run_export|enable_bbr|enable_bbrv3_kernel|remove_all|snell_enable_shadowtls|snell_disable_shadowtls|snell_reconfigure_shadowtls|forward_change|forward_remove_all)
+        self_install|install_protocol|uninstall_protocol|upgrade_protocol|restart_service|stop_service|start_service|run_export|remove_all|snell_enable_shadowtls|snell_disable_shadowtls|snell_reconfigure_shadowtls|forward_change|remove_selected)
             return 0 ;;
         *) [ "${_PD_WRITE_TEST_MODE:-${PD_TEST_MODE:-0}}" = 1 ] ;;
     esac
@@ -355,7 +353,7 @@ write_worker_operation_allowed() {
 write_worker_save_state() {
     local dest="$1" name
     : > "$dest" || return 1
-    for name in SCRIPT_URL BASE_DIR STATE_FILE INSTALLED_BIN SYSTEMD_DIR LOCK_FILE SPEEDTEST_BIN \
+    for name in SCRIPT_URL BASE_DIR STATE_FILE INSTALLED_BIN SYSTEMD_DIR LOCK_FILE \
         OS_ID OS_PRETTY OS_FAMILY ARCH IP IP6 PUBLIC_HOST MEM_TOTAL MEM_AVAIL \
         PD_OPT_SNELL_MAJOR PD_OPT_SNELL_MODE PD_OPT_SNELL_V6_MODE \
         PD_OPT_SNELL_TLS_SNI PD_OPT_SNELL_TLS_PASS PD_OPT_SNELL_TLS_VERSION \
@@ -697,7 +695,7 @@ check_nftables() {
 }
 
 detect_virt() {
-    # 检测虚拟化环境：OpenVZ/Virtuozzo/LXC 无法加载内核模块，影响 BBR 和 nftables
+    # 检测虚拟化环境：OpenVZ/Virtuozzo/LXC 无法加载内核模块，影响 nftables
     local virt=""
     if [ -f /proc/vz/veinfo ] || [ -d /proc/vz ]; then
         virt="openvz"
@@ -1146,25 +1144,12 @@ service_port_listening() {
     '
 }
 
-bindv6only_confirmed_value() {
-    local value
-    if value=$(sysctl -n net.ipv6.bindv6only 2>/dev/null); then
-        :
-    elif value=$(cat /proc/sys/net/ipv6/bindv6only 2>/dev/null); then
-        :
-    else
-        return 1
-    fi
-    case "$value" in 0|1) printf '%s\n' "$value" ;; *) return 1 ;; esac
-}
-
 # Print 1/0 when the family can be confirmed as listening/not listening.
-# In strict mode an IPv6 wildcard does not prove whether its socket accepts
+# An IPv6 wildcard does not prove whether its socket accepts
 # IPv4: IPV6_V6ONLY is per-socket and may override net.ipv6.bindv6only.
-_service_port_family_probe() {
-    local mode="$1" port="$2" transport="$3" service="$4" family="$5"
+service_port_family_probe() {
+    local port="$1" transport="$2" service="$3" family="$4"
     local flag family_flag pid sockets
-    case "$mode" in strict|compat) ;; *) return 2 ;; esac
     case "$transport" in tcp) flag=-ltnp ;; udp) flag=-lunp ;; *) return 2 ;; esac
     case "$family" in ipv4) family_flag=-4 ;; ipv6) family_flag=-6 ;; *) return 2 ;; esac
     pid=$(systemctl show -p MainPID --value "$service" 2>/dev/null) || return 2
@@ -1222,14 +1207,6 @@ _service_port_family_probe() {
     else
         printf '0\n'
     fi
-}
-
-service_port_family_probe() {
-    _service_port_family_probe strict "$@"
-}
-
-service_port_family_compat_probe() {
-    _service_port_family_probe compat "$@"
 }
 
 service_port_family_listening() {
@@ -1892,12 +1869,6 @@ firewall_restore_owned() {
     [ "$rc" -eq 0 ] || { err "恢复防火墙规则 ${spec}/${transport} 失败"; return 1; }
 }
 
-# 兼容旧内部调用；没有所有权记录时绝不猜测并删除用户规则。
-add_firewall() { firewall_add "${2:-legacy}" "$1" "$1" "${3:-tcp}"; }
-add_firewall_range() { firewall_add "${3:-legacy}" "$1" "$2" "${4:-tcp}"; }
-del_firewall() { firewall_remove_owned "${2:-legacy}"; }
-del_firewall_range() { firewall_remove_owned "${3:-legacy}"; }
-
 install_deps() {
     local proto="${1:-}"
     local missing=""
@@ -2219,15 +2190,22 @@ assert_install_target_available() {
 }
 
 assert_owned_resources_safe() {
-    local proto="$1" dir unit candidate svc
+    local proto="$1" dir unit candidate svc check="${2:-apply}"
     dir=$(pdir "$proto")
     svc=$(psvc "$proto")
     unit="$SYSTEMD_DIR/${svc}.service"
     [ ! -L "$dir" ] || { err "协议目录已变为符号链接，拒绝操作: $dir"; return 1; }
+    [ ! -L "$dir/.pd-proxy-owned" ] || { err "协议目录所有权标记异常"; return 1; }
+    if [ "$check" = preview ] && [ -e "$dir/.pd-proxy-owned" ]; then
+        [ -f "$dir/.pd-proxy-owned" ] && grep -Fxq 'PD-proxy owned resource' "$dir/.pd-proxy-owned" \
+            || { err "协议目录所有权标记不匹配"; return 1; }
+    fi
     if [ -e "$dir" ] && [ ! -f "$dir/.pd-proxy-owned" ]; then
         if state_installed "$(pkey "$proto")" && unit_is_pd_owned "$unit" && [ -x "$(pbin "$proto")" ]; then
-            warn "迁移旧版 $(pname "$proto") 资源所有权标记"
-            printf '%s\n' "PD-proxy owned resource" | atomic_write_file "$dir/.pd-proxy-owned" 600 || return 1
+            if [ "$check" != preview ]; then
+                warn "迁移旧版 $(pname "$proto") 资源所有权标记"
+                printf '%s\n' "PD-proxy owned resource" | atomic_write_file "$dir/.pd-proxy-owned" 600 || return 1
+            fi
         else
             err "协议目录缺少 PD-proxy 所有权标记，拒绝操作: $dir"
             return 1
@@ -2242,18 +2220,28 @@ assert_owned_resources_safe() {
         }
     done
     [ "$proto" != hy2 ] || hy2_hop_preflight || return 1
-    if [ "$proto" = snell ] && { [ -e /opt/shadowtls ] || [ -L /opt/shadowtls ] \
+    [ "$proto" = snell ] || return 0
+    local shadow_dir
+    shadow_dir=$(pdir shadowtls) || return 1
+    [ -n "$shadow_dir" ] || return 1
+    if { [ -e "$shadow_dir" ] || [ -L "$shadow_dir" ] \
         || [ -e "$SYSTEMD_DIR/shadowtls-snell.service" ] || [ -L "$SYSTEMD_DIR/shadowtls-snell.service" ]; }; then
-        [ ! -L /opt/shadowtls ] || { err "ShadowTLS 目录已变为符号链接"; return 1; }
+        [ ! -L "$shadow_dir" ] || { err "ShadowTLS 目录已变为符号链接"; return 1; }
         unit_is_pd_owned "$SYSTEMD_DIR/shadowtls-snell.service" \
             || { err "ShadowTLS unit 所有权无法确认"; return 1; }
-        if [ -d /opt/shadowtls ] && [ ! -f /opt/shadowtls/.pd-proxy-owned ] \
-            && state_installed snell && [ -x /opt/shadowtls/shadow-tls ]; then
+        [ ! -L "$shadow_dir/.pd-proxy-owned" ] || { err "ShadowTLS 所有权标记异常"; return 1; }
+        if [ -d "$shadow_dir" ] && [ ! -f "$shadow_dir/.pd-proxy-owned" ] \
+            && state_installed snell && [ -x "$(pbin shadowtls)" ]; then
+            [ "$check" != preview ] || return 0
             warn "迁移旧版 ShadowTLS 资源所有权标记"
-            printf '%s\n' "PD-proxy owned resource" | atomic_write_file /opt/shadowtls/.pd-proxy-owned 600 || return 1
+            printf '%s\n' "PD-proxy owned resource" | atomic_write_file "$shadow_dir/.pd-proxy-owned" 600 || return 1
         fi
-        [ -d /opt/shadowtls ] && [ -f /opt/shadowtls/.pd-proxy-owned ] \
+        [ -d "$shadow_dir" ] && [ -f "$shadow_dir/.pd-proxy-owned" ] \
             || { err "ShadowTLS 目录所有权无法确认"; return 1; }
+        if [ "$check" = preview ]; then
+            grep -Fxq 'PD-proxy owned resource' "$shadow_dir/.pd-proxy-owned" \
+                || { err "ShadowTLS 所有权标记不匹配"; return 1; }
+        fi
     fi
 }
 
@@ -2712,9 +2700,22 @@ snell_shadowtls_unit_values() {
     printf '%s\n%s\n%s\n' "$tls_pass" "$tls_sni" "$tls_proto"
 }
 
+# 菜单、单协议输出和导出共用客户端字段及已验证的地址。
+print_surge_nodes() {
+    local protocol="$1" port="$2" options="$3" style="$4" color="" reset=""
+    if [ "$style" != plain ]; then
+        printf '\n%b[Surge 配置]%b\n' "$CYAN" "$RESET"
+        color=$GREEN; reset=$RESET
+    fi
+    printf '%bProxy = %s, %s, %s, %s%b\n' "$color" "$protocol" "$(format_surge_host "$OUTPUT_HOST4")" "$port" "$options" "$reset"
+    if [ -n "$OUTPUT_HOST6" ]; then
+        printf '%bProxy-IPv6 = %s, %s, %s, %s%b\n' "$color" "$protocol" "$(format_surge_host "$OUTPUT_HOST6")" "$port" "$options" "$reset"
+    fi
+}
+
 snell_output() {
-    local port="$1" psk="$2" major
-    major=$(snell_installed_major 2>/dev/null || echo "${PD_OPT_SNELL_MAJOR:-5}")
+    local port="$1" psk="$2" style="${3:-full}" major options label
+    major=$(snell_installed_major) || return 1
     snell_validate_major "$major" || return 1
     local tls_pass="" tls_sni="" tls_proto="" tls_values="" mode="" mode_arg=""
     if [ "$major" = 6 ]; then
@@ -2734,78 +2735,24 @@ snell_output() {
         tls_proto=$(printf '%s\n' "$tls_values" | sed -n '3p')
         [ -n "$tls_proto" ] || tls_proto="2"
     fi
-    local host4 host6
     select_output_hosts snell || return 1
-    host4="$OUTPUT_HOST4"; host6="$OUTPUT_HOST6"
+    label="Snell v${major}"
+    options="psk=${psk}, version=${major}${mode_arg}, reuse=true"
     if [ -n "$tls_pass" ]; then
-        output_header "Snell v${major} + ShadowTLS" "$port"
-        echo -e "PSK:     ${GREEN}${psk}${RESET}"
-        echo -e "TLS密码: ${GREEN}${tls_pass}${RESET}"
-        echo -e "TLS SNI: ${GREEN}${tls_sni}${RESET}"
-        echo -e "协议:    ${GREEN}ShadowTLS v${tls_proto}${RESET}"
-        echo ""
-        echo -e "${CYAN}[Surge 配置]${RESET}"
-        echo -e "${GREEN}Proxy = snell, $(format_surge_host "$host4"), ${port}, psk=${psk}, version=${major}${mode_arg}, reuse=true, shadow-tls-password=${tls_pass}, shadow-tls-sni=${tls_sni%:*}, shadow-tls-version=${tls_proto}${RESET}"
-        [ -n "$host6" ] && echo -e "${GREEN}Proxy-IPv6 = snell, $(format_surge_host "$host6"), ${port}, psk=${psk}, version=${major}${mode_arg}, reuse=true, shadow-tls-password=${tls_pass}, shadow-tls-sni=${tls_sni%:*}, shadow-tls-version=${tls_proto}${RESET}"
+        label+=" + ShadowTLS"
+        options+=", shadow-tls-password=${tls_pass}, shadow-tls-sni=${tls_sni%:*}, shadow-tls-version=${tls_proto}"
     else
-        output_header "Snell v${major}" "$port"
-        echo -e "PSK:    ${GREEN}${psk}${RESET}"
-        echo ""
-        echo -e "${CYAN}[Surge 配置]${RESET}"
-        echo -e "${GREEN}Proxy = snell, $(format_surge_host "$host4"), ${port}, psk=${psk}, version=${major}${mode_arg}, reuse=true, tfo=true${RESET}"
-        [ -n "$host6" ] && echo -e "${GREEN}Proxy-IPv6 = snell, $(format_surge_host "$host6"), ${port}, psk=${psk}, version=${major}${mode_arg}, reuse=true, tfo=true${RESET}"
+        options+=", tfo=true"
     fi
-    output_footer
-}
-
-repair_snell_ipv6() {
-    local port psk major mode=""
-    port=$(state_get snell "port")
-    psk=$(conf_value "psk" "$(pdir snell)/snell.conf" || echo "")
-    [ -n "$port" ] && [ -n "$psk" ] || return 0
-    major=$(snell_installed_major 2>/dev/null || echo 5)
-    if [ "$major" = 6 ]; then
-        mode=$(snell_current_mode)
-        case "$mode" in default|unshaped|unsafe-raw) ;; *) mode=$(state_get snell snell_mode 2>/dev/null || echo default) ;; esac
-        case "$mode" in default|unshaped|unsafe-raw) ;; *) mode=default ;; esac
+    if [ "$style" != plain ]; then
+        output_header "$label" "$port"
+        printf 'PSK:     %b%s%b\n' "$GREEN" "$psk" "$RESET"
+        if [ -n "$tls_pass" ]; then
+            printf 'TLS密码: %b%s%b\nTLS SNI: %b%s%b\n协议:    ShadowTLS v%s\n' "$GREEN" "$tls_pass" "$RESET" "$GREEN" "$tls_sni" "$RESET" "$tls_proto"
+        fi
     fi
-    PD_LISTEN_FAMILY="${PD_LISTEN_FAMILY:-$(state_get snell listen_family 2>/dev/null || echo auto)}"
-    [ -n "$PD_LISTEN_FAMILY" ] || PD_LISTEN_FAMILY=auto
-    local shadowtls_enabled=0
-    [ -f "$SYSTEMD_DIR/shadowtls-snell.service" ] && shadowtls_enabled=1
-    prepare_snell_listen_family "$major" "$shadowtls_enabled"
-
-    if [ -f "$SYSTEMD_DIR/shadowtls-snell.service" ]; then
-        local svc_file="$SYSTEMD_DIR/shadowtls-snell.service"
-        local bin="/opt/shadowtls/shadow-tls" tls_pass tls_sni server_arg v3_arg="--v3"
-        tls_pass=$(unit_password_value "$svc_file" || echo "")
-        tls_sni=$(unit_arg_value "--tls" "$svc_file" || echo "")
-        server_arg=$(unit_arg_value "--server" "$svc_file" || echo "")
-        grep -q -- '--v3' "$svc_file" 2>/dev/null || v3_arg=""
-        [ -n "$tls_pass" ] && [ -n "$tls_sni" ] && [ -n "$server_arg" ] || return 0
-        snell_configure "${server_arg##*:}" "$psk" "127.0.0.1" "$mode" || return 1
-        write_shadowtls_unit "$port" "${server_arg##*:}" "$tls_sni" "$tls_pass" "$v3_arg" "$bin" || return 1
-        systemctl daemon-reload || return 1
-    else
-        snell_configure "$port" "$psk" auto "$mode" || return 1
-        systemctl daemon-reload || return 1
-    fi
-}
-
-repair_vless_ipv6() {
-    local cfg="$(pdir vless)/config.json"
-    [ -f "$cfg" ] || return 0
-
-    PD_LISTEN_FAMILY="${PD_LISTEN_FAMILY:-$(state_get vless listen_family 2>/dev/null || echo auto)}"
-    [ -n "$PD_LISTEN_FAMILY" ] || PD_LISTEN_FAMILY=auto
-    prepare_listen_family
-    if grep -q '"listen"' "$cfg" 2>/dev/null; then
-        sed 's/"listen"[[:space:]]*:[[:space:]]*"[^"]*"/"listen": "'"$PD_LISTEN_HOST"'"/' "$cfg" \
-            | atomic_write_file "$cfg" 600 || return 1
-    else
-        awk -v host="$PD_LISTEN_HOST" '{print} /"inbounds"[[:space:]]*:[[:space:]]*\[\{/ && !done {print "    \"listen\": \"" host "\","; done=1}' "$cfg" \
-            | atomic_write_file "$cfg" 600 || return 1
-    fi
+    print_surge_nodes snell "$port" "$options" "$style" || return 1
+    [ "$style" = plain ] || output_footer
 }
 
 # ============================================================
@@ -3219,35 +3166,31 @@ hy2_service_args() {
 }
 
 hy2_output() {
-    local port="$1" pass="$2"
-    local host4 host6
+    local port="$1" pass="$2" style="${3:-full}" hop ports="$1" options uri uri6=""
     select_output_hosts hy2 || return 1
-    host4="$OUTPUT_HOST4"; host6="$OUTPUT_HOST6"
-    output_header "Hysteria2" "$port"
-    echo -e "密码:   ${GREEN}${pass}${RESET}"
-    echo ""
-    echo -e "${CYAN}[Surge 配置]${RESET}"
-    local hop_count
-    hop_count=$(state_get hy2 hop)
-    if [ "${hop_count:-0}" -ge 3 ] 2>/dev/null; then
-        local last_port=$((port + hop_count - 1))
-        echo -e "${GREEN}Proxy = hysteria2, $(format_surge_host "$host4"), ${port}, password=${pass}, sni=www.bing.com, skip-cert-verify=true, port-hopping=${port}-${last_port}${RESET}"
-        [ -n "$host6" ] && echo -e "${GREEN}Proxy-IPv6 = hysteria2, $(format_surge_host "$host6"), ${port}, password=${pass}, sni=www.bing.com, skip-cert-verify=true, port-hopping=${port}-${last_port}${RESET}"
-    else
-        echo -e "${GREEN}Proxy = hysteria2, $(format_surge_host "$host4"), ${port}, password=${pass}, sni=www.bing.com, skip-cert-verify=true${RESET}"
-        [ -n "$host6" ] && echo -e "${GREEN}Proxy-IPv6 = hysteria2, $(format_surge_host "$host6"), ${port}, password=${pass}, sni=www.bing.com, skip-cert-verify=true${RESET}"
+    hop=$(state_get hy2 hop) || return 1
+    options="password=${pass}, sni=www.bing.com, skip-cert-verify=true"
+    if [ "${hop:-0}" -ge 3 ] 2>/dev/null; then
+        ports+="-$((port + hop - 1))"
+        options+=", port-hopping=$ports"
     fi
-    echo ""
-    echo -e "${CYAN}[Shadowrocket]${RESET}"
-    if [ "${hop_count:-0}" -ge 3 ] 2>/dev/null; then
-        local uri_last_port=$((port + hop_count - 1))
-        gen_qr "hysteria2://${pass}@${host4}:${port}-${uri_last_port}?sni=www.bing.com&insecure=1#PD-HY2"
-        [ -n "$host6" ] && echo -e "${GREEN}hysteria2://${pass}@${host6}:${port}-${uri_last_port}?sni=www.bing.com&insecure=1#PD-HY2-IPv6${RESET}"
-    else
-        gen_qr "hysteria2://${pass}@${host4}:${port}?sni=www.bing.com&insecure=1#PD-HY2"
-        [ -n "$host6" ] && echo -e "${GREEN}hysteria2://${pass}@${host6}:${port}?sni=www.bing.com&insecure=1#PD-HY2-IPv6${RESET}"
+    uri="hysteria2://${pass}@${OUTPUT_HOST4}:${ports}?sni=www.bing.com&insecure=1#PD-HY2"
+    [ -z "$OUTPUT_HOST6" ] || uri6="hysteria2://${pass}@${OUTPUT_HOST6}:${ports}?sni=www.bing.com&insecure=1#PD-HY2-IPv6"
+    if [ "$style" != plain ]; then
+        output_header Hysteria2 "$port"
+        printf '密码:   %b%s%b\n' "$GREEN" "$pass" "$RESET"
     fi
-    output_footer
+    print_surge_nodes hysteria2 "$port" "$options" "$style" || return 1
+    if [ "$style" = plain ]; then
+        printf '\n# Shadowrocket: %s\n' "$uri"
+        [ -z "$uri6" ] || printf '# Shadowrocket-IPv6: %s\n' "$uri6"
+    else
+        printf '\n%b[Shadowrocket]%b\n' "$CYAN" "$RESET"
+        gen_qr "$uri"
+        printf '%s\n' "$uri"
+        [ -z "$uri6" ] || printf '%s\n' "$uri6"
+        output_footer
+    fi
 }
 
 # ---- VLESS Reality ----
@@ -3771,10 +3714,15 @@ uninstall_protocol_impl() {
         systemctl is-active --quiet "$tls_svc" 2>/dev/null && systemctl stop "$tls_svc"
         systemctl is-enabled --quiet "$tls_svc" 2>/dev/null && systemctl disable "$tls_svc" >/dev/null
         [ ! -e "$tls_unit" ] || { unit_is_pd_owned "$tls_unit" || die "拒绝删除所有权未知的 unit: $tls_unit"; rm -f "$tls_unit"; }
-        [ ! -L /opt/shadowtls ] || die "拒绝递归删除符号链接 /opt/shadowtls"
-        [ ! -e /opt/shadowtls ] || [ -f /opt/shadowtls/.pd-proxy-owned ] \
-            || die "ShadowTLS 目录缺少所有权标记，拒绝删除"
-        [ ! -e /opt/shadowtls ] || rm -rf /opt/shadowtls
+        local shadow_dir
+        shadow_dir=$(pdir shadowtls) || return 1
+        [ -n "$shadow_dir" ] && [ ! -L "$shadow_dir" ] || die "ShadowTLS 目录无效或是符号链接"
+        if [ -e "$shadow_dir" ]; then
+            [ -f "$shadow_dir/.pd-proxy-owned" ] && [ ! -L "$shadow_dir/.pd-proxy-owned" ] \
+                && grep -Fxq 'PD-proxy owned resource' "$shadow_dir/.pd-proxy-owned" \
+                || die "ShadowTLS 目录所有权标记无效，拒绝删除"
+            rm -rf -- "$shadow_dir"
+        fi
     fi
 
     systemctl daemon-reload
@@ -3956,19 +3904,50 @@ ui_update_row() {
     printf '\n'
 }
 
-check_updates() {
-    local component index=2 failed=0 _PD_VERSION_QUERY=1
-    if [ "${1:-}" = menu ]; then ui_page '更新中心'; else title "更新中心 · 检查版本"; fi
-    for component in "${UPDATE_COMPONENTS[@]}"; do
-        inspect_update "$component" 2>/dev/null || failed=1
-        if [ "${1:-}" = menu ]; then
-            update_choices[$index]="$component"
-            update_offers[$index]=""
+# 每个查询只写自己的一行结果。版本字段已校验，其余字段来自本地固定文案。
+query_update_row() {
+    local _PD_VERSION_QUERY=1
+    inspect_update "$1" || UPDATE_STATUS=error
+    printf '%s|%s|%s|%s|%s|%s\n' "$UPDATE_STATUS" "$UPDATE_NAME" "$UPDATE_CURRENT" \
+        "$UPDATE_TARGET" "$UPDATE_CHANNEL" "$UPDATE_HINT"
+}
+
+# 保留菜单会话中的结果，重试只替换失败行。按组件顺序收集，完成顺序不影响编号。
+query_updates() {
+    local scope="$1" dir i component result tmp_start=${#_PD_TMPFILES[@]}
+    local -a jobs=()
+    mktemp_dir_pd dir
+    for i in "${!UPDATE_COMPONENTS[@]}"; do
+        if [ "$scope" = failed ] && [[ "${results[$i]:-}" != error\|* ]]; then continue; fi
+        component="${UPDATE_COMPONENTS[$i]}"
+        query_update_row "$component" > "$dir/$i" 2>/dev/null &
+        jobs[$i]=$!
+    done
+    for i in "${!jobs[@]}"; do
+        if wait "${jobs[$i]}" && IFS= read -r result < "$dir/$i"; then
+            results[$i]="$result"
+        else
+            results[$i]="error|$(update_component_name "${UPDATE_COMPONENTS[$i]}")||||版本查询未完成"
+        fi
+    done
+    cleanup_tmpfiles_from "$tmp_start"
+}
+
+display_updates() {
+    local style="$1" component i index=0 failed=0
+    local UPDATE_NAME UPDATE_CURRENT UPDATE_TARGET UPDATE_CHANNEL UPDATE_STATUS UPDATE_HINT
+    for i in "${!UPDATE_COMPONENTS[@]}"; do
+        component="${UPDATE_COMPONENTS[$i]}"
+        IFS='|' read -r UPDATE_STATUS UPDATE_NAME UPDATE_CURRENT UPDATE_TARGET UPDATE_CHANNEL UPDATE_HINT <<< "${results[$i]}"
+        [ "$UPDATE_STATUS" != absent ] || continue
+        [ "$UPDATE_STATUS" != error ] || failed=1
+        if [ "$style" = menu ]; then
             if [ "$UPDATE_STATUS" = newer ]; then
+                index=$((index + 1)); choices+=" $index"
+                update_choices[$index]="$component"
                 update_offers[$index]="$UPDATE_CURRENT|$UPDATE_TARGET|$UPDATE_CHANNEL|$UPDATE_NAME"
             fi
-            update_rows[$index]=$(ui_update_row "$index")
-            printf '%s\n' "${update_rows[$index]}"
+            ui_update_row "$index"
         else
             display_update
             if [ "$UPDATE_STATUS" = newer ]; then
@@ -3978,9 +3957,15 @@ check_updates() {
                 esac
             fi
         fi
-        index=$((index + 1))
     done
     return "$failed"
+}
+
+check_updates() {
+    local -a results=()
+    title "更新中心 · 检查版本"
+    query_updates all
+    display_updates cli
 }
 
 # 更新日志只保留最近 50 次成功切换，无命令参数、下载地址或配置内容。
@@ -4218,73 +4203,20 @@ show_log() {
 }
 
 show_config_only() {
-    local proto="$1"
-    local key=$(pkey "$proto")
-    if ! state_installed "$key"; then
-        die "$(pname "$proto") 未安装"
-    fi
-
-    local port=$(state_get "$key" "port")
-    [[ "$port" =~ ^[0-9]+$ ]] || { err "协议端口状态无效，拒绝生成配置"; return 1; }
-    case $proto in
-        snell)
-            local psk tls_pass tls_sni tls_proto major mode="" mode_arg=""
-            psk=$(conf_value "psk" "$(pdir snell)/snell.conf" || echo "")
-            [ -n "$psk" ] || { err "Snell PSK 缺失，拒绝生成配置"; return 1; }
-            major=$(snell_installed_major) || { err "Snell大版本状态无效"; return 1; }
-            if [ "$major" = 6 ]; then
-                mode=$(snell_current_mode)
-                case "$mode" in default|unshaped|unsafe-raw) ;; *) mode=$(state_get snell snell_mode 2>/dev/null || echo default) ;; esac
-                case "$mode" in default|unshaped|unsafe-raw) ;; *) mode=default ;; esac
-                mode_arg=", mode=${mode}"
-            fi
-            local host4 host6
-            select_output_hosts snell || return 1
-            host4="$OUTPUT_HOST4"; host6="$OUTPUT_HOST6"
-            local tls_values=""
-            tls_values=$(snell_shadowtls_unit_values 2>/dev/null || true)
-            if [ -f "$SYSTEMD_DIR/shadowtls-snell.service" ] && [ -z "$tls_values" ]; then
-                err "ShadowTLS 凭据缺失，拒绝生成配置"
-                return 1
-            fi
-            if [ -n "$tls_values" ]; then
-                tls_pass=$(printf '%s\n' "$tls_values" | sed -n '1p')
-                tls_sni=$(printf '%s\n' "$tls_values" | sed -n '2p')
-                tls_proto=$(printf '%s\n' "$tls_values" | sed -n '3p')
-                [ -n "$tls_proto" ] || tls_proto="2"
-                echo "Proxy = snell, $(format_surge_host "$host4"), ${port}, psk=${psk}, version=${major}${mode_arg}, reuse=true, shadow-tls-password=${tls_pass}, shadow-tls-sni=${tls_sni%:*}, shadow-tls-version=${tls_proto}"
-                [ -n "$host6" ] && echo "Proxy-IPv6 = snell, $(format_surge_host "$host6"), ${port}, psk=${psk}, version=${major}${mode_arg}, reuse=true, shadow-tls-password=${tls_pass}, shadow-tls-sni=${tls_sni%:*}, shadow-tls-version=${tls_proto}"
-            else
-                echo "Proxy = snell, $(format_surge_host "$host4"), ${port}, psk=${psk}, version=${major}${mode_arg}, reuse=true, tfo=true"
-                [ -n "$host6" ] && echo "Proxy-IPv6 = snell, $(format_surge_host "$host6"), ${port}, psk=${psk}, version=${major}${mode_arg}, reuse=true, tfo=true"
-            fi ;;
-        hy2)
-            local pass hop host4 host6
-            pass=$(yaml_value "password" "$(pdir hy2)/config.yaml" || echo "")
-            [ -n "$pass" ] || { err "Hysteria2 密码缺失，拒绝生成配置"; return 1; }
-            hop=$(state_get "$key" "hop")
-            select_output_hosts hy2 || return 1
-            host4="$OUTPUT_HOST4"; host6="$OUTPUT_HOST6"
-            if [ "$hop" -ge 3 ] 2>/dev/null; then
-                local last_port=$((port + hop - 1))
-                echo "Proxy = hysteria2, $(format_surge_host "$host4"), ${port}, password=${pass}, sni=www.bing.com, skip-cert-verify=true, port-hopping=${port}-${last_port}"
-                [ -n "$host6" ] && echo "Proxy-IPv6 = hysteria2, $(format_surge_host "$host6"), ${port}, password=${pass}, sni=www.bing.com, skip-cert-verify=true, port-hopping=${port}-${last_port}"
-                echo ""
-                echo "# Shadowrocket: hysteria2://${pass}@${host4}:${port}-${last_port}?sni=www.bing.com&insecure=1#PD-HY2"
-                [ -n "$host6" ] && echo "# Shadowrocket-IPv6: hysteria2://${pass}@${host6}:${port}-${last_port}?sni=www.bing.com&insecure=1#PD-HY2-IPv6"
-            else
-                echo "Proxy = hysteria2, $(format_surge_host "$host4"), ${port}, password=${pass}, sni=www.bing.com, skip-cert-verify=true"
-                [ -n "$host6" ] && echo "Proxy-IPv6 = hysteria2, $(format_surge_host "$host6"), ${port}, password=${pass}, sni=www.bing.com, skip-cert-verify=true"
-                echo ""
-                echo "# Shadowrocket: hysteria2://${pass}@${host4}:${port}?sni=www.bing.com&insecure=1#PD-HY2"
-                [ -n "$host6" ] && echo "# Shadowrocket-IPv6: hysteria2://${pass}@${host6}:${port}?sni=www.bing.com&insecure=1#PD-HY2-IPv6"
-            fi ;;
-        vless)
-            local uuid
-            uuid=$(json_value "id" "$(pdir vless)/config.json" || true)
-            vless_output "$port" "$uuid" plain || return 1 ;;
+    local proto="$1" style="${2:-plain}" key port credential
+    key=$(pkey "$proto") || return 1
+    state_installed "$key" || { err "$(pname "$proto") 未安装"; return 1; }
+    port=$(state_get "$key" port) || return 1
+    [[ "$port" =~ ^[0-9]{1,5}$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] \
+        || { err "协议端口状态无效，拒绝生成配置"; return 1; }
+    case "$proto" in
+        snell) credential=$(conf_value psk "$(pdir snell)/snell.conf" || true) ;;
+        hy2) credential=$(yaml_value password "$(pdir hy2)/config.yaml" || true) ;;
+        vless) credential=$(json_value id "$(pdir vless)/config.json" || true) ;;
+        *) return 1 ;;
     esac
-    return 0
+    [ -n "$credential" ] || { err "$(pname "$proto") 凭据缺失，拒绝生成配置"; return 1; }
+    "${proto}_output" "$port" "$credential" "$style"
 }
 
 # ============================================================
@@ -4403,6 +4335,12 @@ show_status() {
             printf '%s  未安装\n' "$name"
         fi
     done
+    local rule_count
+    if rule_count=$(forward_rule_count 2>/dev/null); then
+        printf '  端口转发  %s 条规则\n' "$rule_count"
+    else
+        printf '  端口转发  规则数量未知\n'
+    fi
     if [ "$panel" = 1 ]; then
         if [ "$UI_WIDE" = 1 ]; then printf '\n'; fi
         printf '  %b代理可用性需用真实客户端验证%b\n' "$DIM" "$RESET"
@@ -4418,24 +4356,12 @@ show_status() {
 show_config() {
     title "协议配置"
     echo -e "${CYAN}══════════════════════════════════════════${RESET}"
-    local has_any=false proto key port credential rc=0
+    local has_any=false proto key rc=0
     for proto in $ALL_PROTOS; do
         key=$(pkey "$proto")
         if ! state_installed "$key"; then continue; fi
         has_any=true
-        port=$(state_get "$key" "port")
-        case "$proto" in
-            snell) credential=$(conf_value "psk" "$(pdir snell)/snell.conf" || true) ;;
-            hy2) credential=$(yaml_value "password" "$(pdir hy2)/config.yaml" || true) ;;
-            vless) credential=$(json_value "id" "$(pdir vless)/config.json" || true) ;;
-            *) continue ;;
-        esac
-        if [ -z "$credential" ]; then
-            warn "$(pname "$proto") 凭据缺失，已跳过配置输出"
-            rc=1
-        else
-            "${proto}_output" "$port" "$credential" || rc=1
-        fi
+        show_config_only "$proto" full || rc=1
         echo ""
     done
     if ! $has_any; then
@@ -4444,736 +4370,6 @@ show_config() {
     fi
     echo -e "${CYAN}══════════════════════════════════════════${RESET}"
     return "$rc"
-}
-
-# ============================================================
-# BBR
-# ============================================================
-
-calculate_bbr_buf() {
-    local mbps=${1:-1000} region=${2:-asia}
-    [[ "$mbps" =~ ^[0-9]+$ ]] || mbps=1000
-    local buf=""
-    if [ "$region" = "overseas" ]; then
-        [ "$mbps" -le 100 ] && buf=8
-        [ "$mbps" -le 200 ] && [ -z "$buf" ] && buf=16
-        [ "$mbps" -le 300 ] && [ -z "$buf" ] && buf=20
-        [ "$mbps" -le 500 ] && [ -z "$buf" ] && buf=32
-        [ "$mbps" -le 700 ] && [ -z "$buf" ] && buf=48
-        [ -z "$buf" ] && buf=64
-    else
-        [ "$mbps" -le 100 ] && buf=6
-        [ "$mbps" -le 200 ] && [ -z "$buf" ] && buf=8
-        [ "$mbps" -le 300 ] && [ -z "$buf" ] && buf=10
-        [ "$mbps" -le 500 ] && [ -z "$buf" ] && buf=12
-        [ "$mbps" -le 700 ] && [ -z "$buf" ] && buf=14
-        [ "$mbps" -le 1000 ] && [ -z "$buf" ] && buf=16
-        [ "$mbps" -le 1500 ] && [ -z "$buf" ] && buf=20
-        [ "$mbps" -le 2000 ] && [ -z "$buf" ] && buf=24
-        [ "$mbps" -le 2500 ] && [ -z "$buf" ] && buf=28
-        [ -z "$buf" ] && buf=32
-    fi
-    echo "$buf"
-}
-
-install_speedtest_cli() {
-    local cpu_arch url tmpdir target="$SPEEDTEST_BIN" target_dir tmp_install="" backup=""
-    local old_exists=0 expected actual digest tmp_start=${#_PD_TMPFILES[@]}
-    target_dir=$(dirname "$target")
-    [ -d "$target_dir" ] && [ ! -L "$target_dir" ] \
-        || { err "speedtest 目标目录不安全: $target_dir"; return 1; }
-    if [ -L "$target" ]; then
-        err "拒绝覆盖 speedtest 符号链接: $target"
-        return 1
-    fi
-    if [ -e "$target" ]; then
-        [ -f "$target" ] || { err "speedtest 目标不是普通文件: $target"; return 1; }
-        [ "$(state_get system speedtest_owned 2>/dev/null || true)" = 1 ] \
-            || { err "发现不属于本脚本的 speedtest，拒绝覆盖: $target"; return 1; }
-        expected=$(state_get system speedtest_sha256 2>/dev/null || true)
-        expected=$(printf '%s' "$expected" | tr 'A-F' 'a-f')
-        actual=$(sha256_file "$target" 2>/dev/null || true)
-        [[ "$expected" =~ ^[0-9a-f]{64}$ ]] && [ "$actual" = "$expected" ] \
-            || { err "speedtest 所有权摘要不匹配，拒绝覆盖: $target"; return 1; }
-        old_exists=1
-    elif command -v speedtest >/dev/null 2>&1; then
-        return 0
-    fi
-    cpu_arch=$(uname -m)
-    case "$cpu_arch" in
-        x86_64|amd64) url="https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux-x86_64.tgz" ;;
-        aarch64|arm64) url="https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux-aarch64.tgz" ;;
-        *) warn "speedtest 不支持当前架构: $cpu_arch" >&2; return 1 ;;
-    esac
-    mktemp_dir_pd tmpdir
-    download_https "$url" "$tmpdir/speedtest.tgz" "Ookla speedtest CLI 1.2.0" \
-        || { cleanup_tmpfiles_from "$tmp_start"; return 1; }
-    tar -tzf "$tmpdir/speedtest.tgz" | archive_paths_are_safe \
-        || { cleanup_tmpfiles_from "$tmp_start"; return 1; }
-    tar -xzf "$tmpdir/speedtest.tgz" -C "$tmpdir" >/dev/null 2>&1 \
-        || { cleanup_tmpfiles_from "$tmp_start"; return 1; }
-    [ -f "$tmpdir/speedtest" ] && [ ! -L "$tmpdir/speedtest" ] \
-        || { cleanup_tmpfiles_from "$tmp_start"; return 1; }
-    tmp_install=$(mktemp "$target_dir/.speedtest.XXXXXX") \
-        || { cleanup_tmpfiles_from "$tmp_start"; return 1; }
-    if ! install -m 0755 "$tmpdir/speedtest" "$tmp_install"; then
-        rm -f "$tmp_install"; cleanup_tmpfiles_from "$tmp_start"; return 1
-    fi
-    if [ "$(id -u)" = 0 ] && ! chown root:root "$tmp_install"; then
-        rm -f "$tmp_install"; cleanup_tmpfiles_from "$tmp_start"; return 1
-    fi
-    digest=$(sha256_file "$tmp_install") \
-        || { rm -f "$tmp_install"; cleanup_tmpfiles_from "$tmp_start"; return 1; }
-    if [ "$old_exists" = 1 ]; then
-        backup=$(mktemp "$target_dir/.speedtest-backup.XXXXXX") \
-            || { rm -f "$tmp_install"; cleanup_tmpfiles_from "$tmp_start"; return 1; }
-        cp -p "$target" "$backup" \
-            || { rm -f "$tmp_install" "$backup"; cleanup_tmpfiles_from "$tmp_start"; return 1; }
-    fi
-    # Recheck immediately before the rename so a resource created or changed
-    # while the archive was prepared is never treated as ours.
-    if [ "$old_exists" = 1 ]; then
-        actual=$(sha256_file "$target" 2>/dev/null || true)
-        if [ -L "$target" ] || [ ! -f "$target" ] || [ "$actual" != "$expected" ]; then
-            err "speedtest 目标在安装期间发生变化，拒绝覆盖: $target"
-            rm -f "$tmp_install" "$backup"
-            cleanup_tmpfiles_from "$tmp_start"
-            return 1
-        fi
-    elif [ -e "$target" ] || [ -L "$target" ]; then
-        err "speedtest 目标在安装期间出现，拒绝覆盖: $target"
-        rm -f "$tmp_install"
-        cleanup_tmpfiles_from "$tmp_start"
-        return 1
-    fi
-    if ! mv -f "$tmp_install" "$target"; then
-        rm -f "$tmp_install" "$backup"; cleanup_tmpfiles_from "$tmp_start"; return 1
-    fi
-    if ! state_set_fields system "speedtest_owned=1" "speedtest_sha256=$digest"; then
-        if [ "$old_exists" = 1 ]; then
-            mv -f "$backup" "$target" || err "speedtest 状态写入失败且旧文件回滚失败: $target"
-        else
-            rm -f "$target"
-        fi
-        rm -f "$backup"
-        cleanup_tmpfiles_from "$tmp_start"
-        return 1
-    fi
-    rm -f "$backup"
-    cleanup_tmpfiles_from "$tmp_start"
-    return 0
-}
-
-parse_speedtest_upload() {
-    sed -nE 's/.*[Uu]pload:[[:space:]]*([0-9]+)(\.[0-9]+)?.*/\1/p' | head -1
-}
-
-detect_bbr_bandwidth() {
-    local choice="" server_id="" output="" upload="" servers="" attempt=0
-    echo "" >&2
-    echo -e "  ${MAGENTA}▸ 服务器带宽检测${RESET}" >&2
-    echo "  [1] 自动检测（推荐）" >&2
-    echo "  [2] 手动指定测速服务器 ID" >&2
-    echo "  [3] 手动选择预设档位" >&2
-    echo -ne "  ${MAGENTA}▸${RESET} 选择 [1]: " >&2
-    read -r choice || choice=""
-    choice=${choice:-1}
-    case "$choice" in
-        1)
-            if ! install_speedtest_cli; then
-                warn "speedtest 安装失败，使用默认 1000 Mbps" >&2
-                echo 1000
-                return 0
-            fi
-            step "正在搜索附近测速服务器..." >&2
-            servers=$(speedtest --accept-license --accept-gdpr --servers 2>/dev/null | sed -nE 's/^[[:space:]]*([0-9]+).*/\1/p' | head -n 10 || true)
-            [ -n "$servers" ] || servers="auto"
-            for server_id in $servers; do
-                attempt=$((attempt + 1))
-                [ "$attempt" -gt 5 ] && break
-                if [ "$server_id" = "auto" ]; then
-                    output=$(speedtest --accept-license --accept-gdpr 2>&1 || true)
-                else
-                    output=$(speedtest --accept-license --accept-gdpr --server-id="$server_id" 2>&1 || true)
-                fi
-                upload=$(printf '%s\n' "$output" | parse_speedtest_upload || true)
-                if [ -n "$upload" ] && ! printf '%s\n' "$output" | grep -qi 'FAILED\|error'; then
-                    info "检测到上传带宽: ${upload} Mbps" >&2
-                    echo "$upload"
-                    return 0
-                fi
-            done
-            warn "自动测速失败，使用默认 1000 Mbps" >&2
-            echo 1000 ;;
-        2)
-            if ! install_speedtest_cli; then
-                warn "speedtest 安装失败，使用默认 1000 Mbps" >&2
-                echo 1000
-                return 0
-            fi
-            echo -ne "  输入测速服务器 ID: " >&2
-            read -r server_id || server_id=""
-            if [[ "$server_id" =~ ^[0-9]+$ ]]; then
-                output=$(speedtest --accept-license --accept-gdpr --server-id="$server_id" 2>&1 || true)
-                upload=$(printf '%s\n' "$output" | parse_speedtest_upload || true)
-                if [ -n "$upload" ] && ! printf '%s\n' "$output" | grep -qi 'FAILED\|error'; then
-                    info "检测到上传带宽: ${upload} Mbps" >&2
-                    echo "$upload"
-                    return 0
-                fi
-            fi
-            warn "指定服务器测速失败，使用默认 1000 Mbps" >&2
-            echo 1000 ;;
-        3)
-            prompt_bbr_bandwidth_preset ;;
-        *)
-            echo 1000 ;;
-    esac
-}
-
-prompt_bbr_bandwidth_preset() {
-    local c custom
-    echo "" >&2
-    echo -e "  ${MAGENTA}▸ 手动选择带宽档位${RESET}" >&2
-    echo "  [1] 100 Mbps   [2] 200 Mbps   [3] 300 Mbps" >&2
-    echo "  [4] 500 Mbps   [5] 700 Mbps   [6] 1000 Mbps" >&2
-    echo "  [7] 1500 Mbps  [8] 2000 Mbps  [9] 2500 Mbps" >&2
-    echo "  [10] 自定义输入" >&2
-    echo -ne "  ${MAGENTA}▸${RESET} 选择 [6]: " >&2
-    read -r c || c=""
-    case "${c:-6}" in
-        1) echo 100 ;; 2) echo 200 ;; 3) echo 300 ;; 4) echo 500 ;; 5) echo 700 ;;
-        6) echo 1000 ;; 7) echo 1500 ;; 8) echo 2000 ;; 9) echo 2500 ;;
-        10)
-            while true; do
-                echo -ne "  输入带宽 Mbps: " >&2
-                read -r custom || custom=""
-                [[ "$custom" =~ ^[0-9]+$ ]] && [ "$custom" -gt 0 ] && { echo "$custom"; return 0; }
-                warn "请输入有效数字" >&2
-            done ;;
-        *) echo 1000 ;;
-    esac
-}
-
-prompt_bbr_region() {
-    local c
-    echo "" >&2
-    echo -e "  ${MAGENTA}▸ 服务地区${RESET}" >&2
-    echo "  [1] 亚太地区（港/日/新/韩等，RTT < 100ms）" >&2
-    echo "  [2] 美国/欧洲（跨洋，RTT 150-300ms）" >&2
-    echo -ne "  ${MAGENTA}▸${RESET} 选择 [1]: " >&2
-    read -r c || c=""
-    case "$c" in 2) echo overseas ;; *) echo asia ;; esac
-}
-
-apply_mss_clamp() {
-    command -v iptables >/dev/null 2>&1 || return 0
-    if iptables -t mangle -C FORWARD -p tcp --tcp-flags SYN,RST SYN -m comment --comment PD-proxy:mss -j TCPMSS --clamp-mss-to-pmtu >/dev/null 2>&1; then
-        [ "$(state_get system mss_owned 2>/dev/null || true)" = 1 ] \
-            || { err "发现带 PD-proxy 标记但所有权状态缺失的 MSS rule，拒绝接管"; return 1; }
-        return 0
-    fi
-    iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -m comment --comment PD-proxy:mss -j TCPMSS --clamp-mss-to-pmtu \
-        || { err "添加 MSS clamp 规则失败"; return 1; }
-    state_set system mss_owned 1 || {
-        iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -m comment --comment PD-proxy:mss -j TCPMSS --clamp-mss-to-pmtu >/dev/null 2>&1 || true
-        return 1
-    }
-}
-
-write_bbr_persist_service() {
-    if [ -e /usr/local/bin/pd-bbr-apply.sh ] \
-        && { [ "$(state_get system bbr_persist_owned 2>/dev/null || true)" != 1 ] \
-            || ! grep -q '^# PD-proxy owned resource$' /usr/local/bin/pd-bbr-apply.sh 2>/dev/null; }; then
-        err "发现非本脚本所有的 /usr/local/bin/pd-bbr-apply.sh，拒绝覆盖"
-        return 1
-    fi
-    if [ -e "$SYSTEMD_DIR/pd-bbr-apply.service" ] \
-        && { [ "$(state_get system bbr_persist_owned 2>/dev/null || true)" != 1 ] \
-            || ! unit_is_pd_owned "$SYSTEMD_DIR/pd-bbr-apply.service"; }; then
-        err "发现非本脚本所有的 pd-bbr-apply.service，拒绝覆盖"
-        return 1
-    fi
-    atomic_write_file /usr/local/bin/pd-bbr-apply.sh 755 <<'EOF' || return 1
-#!/usr/bin/env bash
-# PD-proxy owned resource
-for d in /sys/class/net/*; do
-    [ -e "$d" ] || continue
-    dev=$(basename "$d")
-    case "$dev" in lo|docker*|veth*|br-*|virbr*|zt*|tailscale*|wg*|tun*|tap*) continue ;; esac
-    tc qdisc replace dev "$dev" root fq 2>/dev/null || true
-done
-EOF
-    atomic_write_file "$SYSTEMD_DIR/pd-bbr-apply.service" 644 <<'EOF' || return 1
-[Unit]
-Description=PD-proxy: BBR network runtime tuning
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/usr/local/bin/pd-bbr-apply.sh
-
-[Install]
-WantedBy=multi-user.target
-EOF
-    systemctl daemon-reload || return 1
-    systemctl enable pd-bbr-apply.service >/dev/null || return 1
-    state_set system bbr_persist_owned 1 || {
-        systemctl disable --now pd-bbr-apply.service >/dev/null 2>&1 || true
-        rm -f "$SYSTEMD_DIR/pd-bbr-apply.service" /usr/local/bin/pd-bbr-apply.sh
-        systemctl daemon-reload >/dev/null 2>&1 || true
-        return 1
-    }
-}
-
-apply_tc_fq() {
-    if ! command -v tc >/dev/null 2>&1; then return 0; fi
-    local applied=0 dev
-    for dev in $(ls /sys/class/net/ 2>/dev/null); do
-        case "$dev" in
-            lo|docker*|veth*|br-*|virbr*|zt*|tailscale*|wg*|tun*|tap*) continue ;;
-        esac
-        tc qdisc replace dev "$dev" root fq 2>/dev/null && applied=$((applied+1))
-    done
-    if [ "$applied" -gt 0 ]; then
-        state_set system tc_fq_applied 1 || { err "记录 tc fq 运行时变更失败"; return 1; }
-        info "已对 ${applied} 个网卡应用 fq 队列算法（即时生效）"
-    fi
-    return 0
-}
-
-select_xanmod_package() {
-    if [ -n "${PD_XANMOD_PACKAGE:-}" ]; then
-        echo "$PD_XANMOD_PACKAGE"
-        return 0
-    fi
-    local flags=""
-    flags=$(sed -n 's/^flags[[:space:]]*: //p' /proc/cpuinfo 2>/dev/null | head -1 || true)
-    local has_v2=true has_v3=true f
-    for f in cx16 lahf_lm popcnt sse4_1 sse4_2 ssse3; do
-        echo " $flags " | grep -q " $f " || has_v2=false
-    done
-    for f in avx avx2 bmi1 bmi2 f16c fma movbe xsave; do
-        echo " $flags " | grep -q " $f " || has_v3=false
-    done
-    if ! echo " $flags " | grep -Eq ' (lzcnt|abm) '; then
-        has_v3=false
-    fi
-    if $has_v2 && $has_v3; then
-        echo "linux-xanmod-x64v3"
-    elif $has_v2; then
-        echo "linux-xanmod-x64v2"
-    else
-        echo "linux-xanmod-x64v1"
-    fi
-}
-
-select_xanmod_package_candidates() {
-    local base_pkg
-    base_pkg=$(select_xanmod_package)
-    case "$base_pkg" in
-        linux-xanmod-x64v1)
-            printf '%s\n' linux-xanmod-x64v1 linux-xanmod-lts-x64v1 ;;
-        linux-xanmod-x64v2)
-            printf '%s\n' linux-xanmod-x64v2 linux-xanmod-lts-x64v2 ;;
-        linux-xanmod-x64v3)
-            printf '%s\n' linux-xanmod-x64v3 linux-xanmod-lts-x64v3 ;;
-        *)
-            printf '%s\n' "$base_pkg" ;;
-    esac
-}
-
-xanmod_supported_codename() {
-    case "$1" in
-        bookworm|trixie|forky|sid|noble|plucky|questing|resolute|stonking|faye|gigi|wilma|xia|zara|zena) return 0 ;;
-        *) return 1 ;;
-    esac
-}
-
-check_xanmod_disk_space() {
-    local root_avail boot_avail var_avail
-    root_avail=$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}' || echo 0)
-    [[ "$root_avail" =~ ^[0-9]+$ ]] || root_avail=0
-    if [ "$root_avail" -lt 1200 ]; then
-        warn "根分区可用空间不足：${root_avail}MB，安装 XanMod 内核建议至少 1200MB"
-        warn "请先清理空间：apt-get clean && apt-get autoremove --purge"
-        return 1
-    fi
-    if mountpoint -q /boot 2>/dev/null; then
-        boot_avail=$(df -Pm /boot 2>/dev/null | awk 'NR==2{print $4}' || echo 0)
-        [[ "$boot_avail" =~ ^[0-9]+$ ]] || boot_avail=0
-        if [ "$boot_avail" -lt 300 ]; then
-            warn "/boot 可用空间不足：${boot_avail}MB，安装新内核建议至少 300MB"
-            warn "请先清理旧内核或扩大 /boot 分区"
-            return 1
-        fi
-    fi
-    if mountpoint -q /var 2>/dev/null; then
-        var_avail=$(df -Pm /var 2>/dev/null | awk 'NR==2{print $4}' || echo 0)
-        [[ "$var_avail" =~ ^[0-9]+$ ]] || var_avail=0
-        if [ "$var_avail" -lt 600 ]; then
-            warn "/var 可用空间不足：${var_avail}MB，APT 下载内核包建议至少 600MB"
-            warn "请先清理 /var/cache/apt 或扩大 /var 分区"
-            return 1
-        fi
-    fi
-    return 0
-}
-
-ensure_xanmod_swap() {
-    PD_XANMOD_SWAP_CREATED=0
-    PD_XANMOD_SWAP_FSTAB_BAK=""
-    local mem_total swap_total root_avail swap_mb=0 need_mb ans fstab_bak
-    mem_total=$(free -m 2>/dev/null | awk '/^Mem:/{print $2}' || echo 0)
-    swap_total=$(free -m 2>/dev/null | awk '/^Swap:/{print $2}' || echo 0)
-    [[ "$mem_total" =~ ^[0-9]+$ ]] || mem_total=0
-    [[ "$swap_total" =~ ^[0-9]+$ ]] || swap_total=0
-    [ "$mem_total" -gt 0 ] || return 0
-    [ "$mem_total" -ge 1024 ] || swap_mb=1024
-    [ "$mem_total" -lt 512 ] && swap_mb=1536
-    [ "$swap_total" -ge 512 ] && return 0
-    [ "$swap_mb" -gt 0 ] || return 0
-    if [ -e /swapfile ] || [ -L /swapfile ]; then
-        warn "检测到 /swapfile 已存在，避免覆盖现有路径，已停止 BBRv3 安装"
-        return 1
-    fi
-    root_avail=$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}' || echo 0)
-    [[ "$root_avail" =~ ^[0-9]+$ ]] || root_avail=0
-    need_mb=$((swap_mb + 1500))
-    if [ "$root_avail" -lt "$need_mb" ]; then
-        warn "内存 ${mem_total}MB 且 swap 不足，但根分区可用 ${root_avail}MB，不足以安全创建 ${swap_mb}MB swap 并安装内核"
-        warn "请扩容磁盘或手动清理后重试；已停止 BBRv3 安装"
-        return 1
-    fi
-    warn "检测到内存较小：${mem_total}MB，当前 swap：${swap_total}MB"
-    warn "建议创建 ${swap_mb}MB swap，降低内核安装时内存不足风险"
-    echo -ne "  是否创建 swap？(y/N): "
-    read -r ans || ans=""
-    [ "$ans" = "y" ] || [ "$ans" = "Y" ] || { info "已跳过 swap 创建"; return 0; }
-    step "创建 ${swap_mb}MB swap..."
-    fstab_bak="/etc/fstab.pdproxy.$(date +%Y%m%d%H%M%S).bak"
-    cp /etc/fstab "$fstab_bak" 2>/dev/null || true
-    if command -v fallocate >/dev/null 2>&1 && fallocate -l "${swap_mb}M" /swapfile 2>/dev/null; then
-        :
-    elif ! dd if=/dev/zero of=/swapfile bs=1M count="$swap_mb" status=none 2>/dev/null; then
-        rm -f /swapfile
-        [ -f "$fstab_bak" ] && cp "$fstab_bak" /etc/fstab 2>/dev/null || true
-        warn "swap 文件创建失败，已停止 BBRv3 安装"
-        return 1
-    fi
-    chmod 600 /swapfile
-    if ! mkswap /swapfile >/dev/null 2>&1 || ! swapon /swapfile >/dev/null 2>&1; then
-        swapoff /swapfile >/dev/null 2>&1 || true
-        rm -f /swapfile
-        [ -f "$fstab_bak" ] && cp "$fstab_bak" /etc/fstab 2>/dev/null || true
-        warn "swap 创建失败，已回滚，已停止 BBRv3 安装"
-        return 1
-    fi
-    if ! grep -q '^/swapfile ' /etc/fstab 2>/dev/null; then
-        local fstab_tmp
-        fstab_tmp=$(mktemp /etc/.fstab.pd.XXXXXX) || return 1
-        if ! awk '{ print } END { print "/swapfile none swap sw 0 0" }' /etc/fstab > "$fstab_tmp" \
-            || ! atomic_write_file /etc/fstab 644 < "$fstab_tmp"; then
-            rm -f "$fstab_tmp"
-            swapoff /swapfile >/dev/null 2>&1 || true
-            rm -f /swapfile
-            [ -f "$fstab_bak" ] && cp "$fstab_bak" /etc/fstab 2>/dev/null || true
-            warn "写入 /etc/fstab 失败，swap 已回滚，已停止 BBRv3 安装"
-            return 1
-        fi
-        rm -f "$fstab_tmp"
-    fi
-    PD_XANMOD_SWAP_CREATED=1
-    PD_XANMOD_SWAP_FSTAB_BAK="$fstab_bak"
-    state_set system swap_owned 1 || { rollback_xanmod_swap_if_created; return 1; }
-    state_set system swap_bytes "$(stat -c%s /swapfile 2>/dev/null || echo 0)" || { rollback_xanmod_swap_if_created; return 1; }
-    state_set system swap_fstab_owned 1 || { rollback_xanmod_swap_if_created; return 1; }
-    info "swap 已创建并启用：${swap_mb}MB"
-}
-
-rollback_xanmod_swap_if_created() {
-    [ "${PD_XANMOD_SWAP_CREATED:-0}" = "1" ] || return 0
-    swapoff /swapfile >/dev/null 2>&1 || true
-    rm -f /swapfile
-    if [ -n "${PD_XANMOD_SWAP_FSTAB_BAK:-}" ] && [ -f "$PD_XANMOD_SWAP_FSTAB_BAK" ]; then
-        cp "$PD_XANMOD_SWAP_FSTAB_BAK" /etc/fstab 2>/dev/null || true
-    else
-        sed -i '\#^/swapfile #d' /etc/fstab 2>/dev/null || true
-    fi
-    PD_XANMOD_SWAP_CREATED=0
-    state_set system swap_owned 0 2>/dev/null || true
-    state_set system swap_fstab_owned 0 2>/dev/null || true
-    warn "已回滚本次为 BBRv3 创建的 swap"
-}
-
-recover_xanmod_apt_failure() {
-    rm -f /etc/apt/sources.list.d/xanmod-release.list
-    apt-get -f install -y >/dev/null 2>&1 || true
-    apt-get clean >/dev/null 2>&1 || true
-}
-
-enable_bbr() {
-    local running_cc buf_mb buf_bytes band region
-    running_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "")
-
-    # ① 已运行：输出摘要，但仍继续刷新调优参数
-    if [ "$running_cc" = "bbr" ]; then
-        local qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "?")
-        local rmem_max=$(sysctl -n net.core.rmem_max 2>/dev/null || echo "?")
-        echo -e "  BBR 已运行：${GREEN}${running_cc}${RESET} / qdisc: ${CYAN}${qdisc}${RESET}"
-        echo -e "  缓冲上限: rmem_max=$(numfmt --to=iec "$rmem_max" 2>/dev/null || echo "$rmem_max")"
-    fi
-
-    # ② 未运行 BBR 时才检查内核/虚拟化；已运行 BBR 则允许刷新调优参数。
-    if [ "$running_cc" != "bbr" ]; then
-        local kernel_major kernel_minor
-        kernel_major=$(uname -r | cut -d. -f1)
-        kernel_minor=$(uname -r | cut -d. -f2 | sed 's/[^0-9].*//')
-        [[ "$kernel_major" =~ ^[0-9]+$ ]] || kernel_major=0
-        [[ "$kernel_minor" =~ ^[0-9]+$ ]] || kernel_minor=0
-        if [ "$kernel_major" -lt 4 ] || { [ "$kernel_major" -eq 4 ] && [ "$kernel_minor" -lt 9 ]; }; then
-            warn "内核版本过低 ($(uname -r))，BBR 需要 ≥ 4.9"
-            return 1
-        fi
-
-        if detect_virt 2>/dev/null | grep -qiE 'openvz|virtuozzo|lxc'; then
-            warn "当前虚拟化环境不支持加载内核模块，无法开启 BBR"
-            return 1
-        fi
-    fi
-
-    # 不改写 /etc/sysctl.conf 或用户的其他 sysctl 文件，只管理自己的独立文件。
-
-    # ⑤ 按 vps-tcp-tune 逻辑：自动/手动带宽 + 地区决定缓冲区
-    if [ -n "${PD_BBR_BANDWIDTH:-}" ]; then
-        band="$PD_BBR_BANDWIDTH"
-    elif [ -t 0 ]; then
-        band=$(detect_bbr_bandwidth)
-    else
-        band=1000
-    fi
-    if [ -n "${PD_BBR_REGION:-}" ]; then
-        region="$PD_BBR_REGION"
-    elif [ -t 0 ]; then
-        region=$(prompt_bbr_region)
-    else
-        region=asia
-    fi
-    [[ "$band" =~ ^[0-9]+$ ]] || band=1000
-    case "$region" in asia|overseas) ;; *) region=asia ;; esac
-    buf_mb=$(calculate_bbr_buf "$band" "$region")
-    buf_bytes=$((buf_mb * 1024 * 1024))
-
-    local region_label="亚太"
-    [ "$region" = "overseas" ] && region_label="欧美"
-
-    step "开启 BBR (带宽: ${band} Mbps / 地区: ${region_label} / 缓冲: ${buf_mb} MB)"
-
-    # ⑥ 写入独立配置文件
-    mkdir -p /etc/sysctl.d
-    local sysctl_conf=/etc/sysctl.d/99-pdproxy.conf
-    if [ -e "$sysctl_conf" ] \
-        && { [ "$(state_get system bbr_sysctl_owned 2>/dev/null || true)" != 1 ] \
-            || ! grep -q '^# PD-proxy owned resource$' "$sysctl_conf" 2>/dev/null; }; then
-        err "$sysctl_conf 已存在且所有权未知，拒绝覆盖"
-        return 1
-    fi
-    atomic_write_file "$sysctl_conf" 644 << SYSCTL_EOF || return 1
-# PD-proxy owned resource
-# BBR 优化 ($(date '+%F %T'))
-# 带宽: ${band} Mbps | 地区: ${region_label} | 缓冲: ${buf_mb} MB
-
-# 拥塞控制
-net.core.default_qdisc=fq
-net.ipv4.tcp_congestion_control=bbr
-
-# TCP 缓冲 (${buf_mb}MB)
-net.core.rmem_max=${buf_bytes}
-net.core.wmem_max=${buf_bytes}
-net.ipv4.tcp_rmem=4096 87380 ${buf_bytes}
-net.ipv4.tcp_wmem=4096 65536 ${buf_bytes}
-
-# 连接优化
-net.ipv4.tcp_tw_reuse=1
-net.ipv4.ip_local_port_range=1024 65535
-net.core.somaxconn=4096
-net.ipv4.tcp_max_syn_backlog=8192
-net.core.netdev_max_backlog=5000
-
-# TCP 高级
-net.ipv4.tcp_slow_start_after_idle=0
-net.ipv4.tcp_mtu_probing=1
-net.ipv4.tcp_notsent_lowat=16384
-net.ipv4.tcp_fastopen=3
-
-# 连接回收
-net.ipv4.tcp_fin_timeout=15
-net.ipv4.tcp_max_tw_buckets=5000
-
-# 保活
-net.ipv4.tcp_keepalive_time=300
-net.ipv4.tcp_keepalive_intvl=30
-net.ipv4.tcp_keepalive_probes=5
-
-# UDP (Hysteria2 / QUIC)
-net.ipv4.udp_rmem_min=8192
-net.ipv4.udp_wmem_min=8192
-
-# 安全
-net.ipv4.tcp_syncookies=1
-
-# 虚拟内存与调度优化
-vm.swappiness=5
-vm.dirty_ratio=15
-vm.dirty_background_ratio=5
-vm.overcommit_memory=1
-vm.vfs_cache_pressure=50
-kernel.sched_autogroup_enabled=0
-SYSCTL_EOF
-    state_set system bbr_sysctl_owned 1 || { rm -f "$sysctl_conf"; return 1; }
-
-    # ⑦ 应用：先尝试加载模块，再应用 sysctl，避免 congestion_control=bbr 失败提前退出。
-    modprobe tcp_bbr 2>/dev/null || true
-    sysctl -p "$sysctl_conf" >/dev/null 2>&1 || { err "部分 BBR 内核参数应用失败"; return 1; }
-
-    # ⑧ tc fq 即时生效
-    apply_tc_fq || return 1
-    apply_mss_clamp || return 1
-    write_bbr_persist_service || return 1
-
-    # ⑨ 验证
-    running_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "")
-    if [ "$running_cc" = "bbr" ]; then
-        info "BBR 已开启 (${running_cc})"
-    else
-        warn "BBR 未生效 (当前: ${running_cc})，可能需要重启系统"
-        return 1
-    fi
-    return 0
-}
-
-# ---- BBRv3 内核（XanMod）----
-enable_bbrv3_kernel() {
-    info "正在检查内核..."
-
-    # ① 已安装
-    if grep -qi 'xanmod' /proc/version 2>/dev/null; then
-        info "XanMod 内核已运行，将检查仓库中是否有可更新内核"
-    fi
-
-    # ② 虚拟化限制
-    if detect_virt 2>/dev/null | grep -qiE 'openvz|virtuozzo|lxc'; then
-        warn "当前虚拟化环境不支持更换内核（$(detect_virt 2>/dev/null)），跳过"
-        return 1
-    fi
-
-    # ③ 架构限制：XanMod x64 系列仅适用于 x86_64/amd64
-    case "$(uname -m)" in
-        x86_64|amd64) ;;
-        *) warn "XanMod x64 内核仅支持 x86_64/amd64，当前架构: $(uname -m)"; return 1 ;;
-    esac
-
-    # ④ 确认
-    echo ""
-    warn "安装 XanMod 内核后需要重启系统才能生效"
-    echo -ne "  是否继续？(y/N): "
-    read -r ans || ans=""
-    [ "$ans" != "y" ] && [ "$ans" != "Y" ] && { info "已取消"; return 0; }
-
-    # ⑤ 安装依赖
-    step "安装 XanMod BBRv3 内核..."
-    check_xanmod_disk_space || return 1
-    ensure_xanmod_swap || return 1
-    apt-get update -qq || { rollback_xanmod_swap_if_created; warn "apt-get update 失败，无法安装 XanMod"; return 1; }
-    apt-get install -y -qq gnupg lsb-release curl ca-certificates >/dev/null || { rollback_xanmod_swap_if_created; warn "安装 XanMod 依赖失败"; return 1; }
-    mkdir -p /etc/apt/keyrings || return 1
-
-    local key_tmp
-    mktemp_pd key_tmp
-    curl_https -fsSL https://dl.xanmod.org/archive.key -o "$key_tmp" || { rollback_xanmod_swap_if_created; warn "下载 XanMod GPG key 失败"; return 1; }
-    if [ -n "${PD_XANMOD_KEY_SHA256:-}" ]; then
-        verify_expected_sha256 "$key_tmp" "$PD_XANMOD_KEY_SHA256" "XanMod archive.key" \
-            || { rollback_xanmod_swap_if_created; return 1; }
-    elif [ "${PD_STRICT_CHECKSUM:-0}" = 1 ]; then
-        rollback_xanmod_swap_if_created
-        err "XanMod archive.key 未设置 PD_XANMOD_KEY_SHA256；严格模式拒绝导入"
-        return 1
-    else
-        warn "XanMod archive.key 仅由 HTTPS 获取，未固定独立摘要；可设置 PD_XANMOD_KEY_SHA256"
-    fi
-    if [ -e /etc/apt/keyrings/xanmod-archive-keyring.gpg ]; then
-        local old_key_sha current_key_sha
-        old_key_sha=$(state_get system xanmod_key_sha256 2>/dev/null || true)
-        current_key_sha=$(sha256_file /etc/apt/keyrings/xanmod-archive-keyring.gpg 2>/dev/null || true)
-        if [ "$(state_get system xanmod_key_owned 2>/dev/null || true)" != 1 ] \
-            || [ -z "$old_key_sha" ] || [ "$old_key_sha" != "$current_key_sha" ]; then
-            warn "XanMod keyring 已存在但所有权/摘要无法确认，拒绝覆盖"
-            rollback_xanmod_swap_if_created
-            return 1
-        fi
-    fi
-    rm -f /etc/apt/keyrings/xanmod-archive-keyring.gpg || return 1
-    gpg --dearmor -o /etc/apt/keyrings/xanmod-archive-keyring.gpg "$key_tmp" 2>/dev/null || { rollback_xanmod_swap_if_created; warn "导入 XanMod GPG key 失败"; return 1; }
-    state_set system xanmod_key_owned 1 || { rm -f /etc/apt/keyrings/xanmod-archive-keyring.gpg; return 1; }
-    state_set system xanmod_key_sha256 "$(sha256_file /etc/apt/keyrings/xanmod-archive-keyring.gpg)" \
-        || { rm -f /etc/apt/keyrings/xanmod-archive-keyring.gpg; return 1; }
-    local codename
-    codename=$(lsb_release -sc 2>/dev/null || sed -n 's/^VERSION_CODENAME=//p' /etc/os-release 2>/dev/null | head -1 || true)
-    [ -n "$codename" ] || { rollback_xanmod_swap_if_created; warn "无法识别系统代号，无法添加 XanMod 源"; return 1; }
-    if ! xanmod_supported_codename "$codename"; then
-        warn "XanMod 官方源暂不支持当前系统代号: $codename"
-        warn "支持: bookworm/trixie/forky/sid/noble/plucky/questing/resolute/stonking 以及 Linux Mint faye/gigi/wilma/xia/zara/zena"
-        warn "已取消 BBRv3 内核安装；可继续使用 pd --bbr 开启普通 BBR"
-        rollback_xanmod_swap_if_created
-        return 1
-    fi
-    if [ -e /etc/apt/sources.list.d/xanmod-release.list ] \
-        && { [ "$(state_get system xanmod_repo_owned 2>/dev/null || true)" != 1 ] \
-            || ! grep -q '^# PD-proxy owned resource$' /etc/apt/sources.list.d/xanmod-release.list 2>/dev/null; }; then
-            warn "XanMod 源已存在且所有权未知，拒绝覆盖"
-            rollback_xanmod_swap_if_created
-            return 1
-    fi
-    printf '%s\n' "# PD-proxy owned resource" "deb [signed-by=/etc/apt/keyrings/xanmod-archive-keyring.gpg] https://deb.xanmod.org ${codename} main" \
-        | atomic_write_file /etc/apt/sources.list.d/xanmod-release.list 644 || return 1
-    state_set system xanmod_repo_owned 1 || { rm -f /etc/apt/sources.list.d/xanmod-release.list; return 1; }
-    state_set system xanmod_key_owned 1 || return 1
-
-    apt-get update -qq || { rm -f /etc/apt/sources.list.d/xanmod-release.list; rollback_xanmod_swap_if_created; warn "刷新 XanMod APT 源失败，已移除 XanMod 源"; return 1; }
-    local xanmod_pkg="" candidate
-    while IFS= read -r candidate; do
-        [ -n "$candidate" ] || continue
-        if apt-cache show "$candidate" >/dev/null 2>&1; then
-            xanmod_pkg="$candidate"
-            break
-        fi
-        warn "当前系统源中没有 $candidate 包，尝试下一个兼容包..."
-    done < <(select_xanmod_package_candidates)
-    if [ -z "$xanmod_pkg" ]; then
-        rm -f /etc/apt/sources.list.d/xanmod-release.list
-        warn "当前 XanMod 源没有适合此 CPU/系统的内核包，已移除 XanMod 源"
-        rollback_xanmod_swap_if_created
-        return 1
-    fi
-    info "选择内核包: $xanmod_pkg"
-    if ! apt-get install -y -qq "$xanmod_pkg" 2>/dev/null; then
-        recover_xanmod_apt_failure
-        rollback_xanmod_swap_if_created
-        warn "XanMod 内核安装失败，已移除 XanMod 源并尝试修复 APT 状态"
-        warn "如果日志出现 No space left on device，请清理磁盘后重试：apt-get clean && apt-get autoremove --purge"
-        return 1
-    fi
-    update-grub 2>/dev/null || true
-
-    info "XanMod BBRv3 内核已安装"
-    echo ""
-    warn "需要重启才能生效，重启后执行 pd --bbr 即可开启 BBRv3"
-    echo -ne "  是否现在重启？(y/N): "
-    read -r ans || ans=""
-    [ "$ans" != "y" ] && [ "$ans" != "Y" ] && { info "请稍后手动重启"; return 0; }
-    reboot
 }
 
 # ============================================================
@@ -5560,7 +4756,8 @@ forward_rule_line() {
 
 forward_rule_count() {
     local rules
-    rules=$(forward_rules_file)
+    rules=$(forward_rules_file) || return 1
+    [ ! -L "${rules%/*}" ] && [ ! -L "$rules" ] || return 1
     [ -f "$rules" ] || { echo 0; return 0; }
     awk -F'|' 'NF { n++ } END { print n+0 }' "$rules"
 }
@@ -6090,124 +5287,89 @@ forward_change() {
     fi
 }
 
+# 所有交互式卸载在写锁内预检并等待确认，取消时不迁移旧标记。
+confirm_removal() {
+    local answer
+    printf '  输入 yes 确认删除，默认取消: '
+    IFS= read -r answer && [ "$answer" = yes ]
+}
+
+preview_protocol_removal() {
+    local proto="$1" label
+    assert_owned_resources_safe "$proto" preview || return 1
+    label=$(pname "$proto") || return 1
+    if [ "$proto" = snell ]; then
+        label+=" v$(snell_installed_major)"
+        [ ! -f "$SYSTEMD_DIR/shadowtls-snell.service" ] || label+=" + ShadowTLS"
+    elif [ "$proto" = hy2 ] && [ -f "$SYSTEMD_DIR/pd-hy2-hop.service" ]; then
+        label+="（含端口跳跃）"
+    fi
+    printf '  • %s 服务、配置和所管理的防火墙规则\n' "$label"
+}
+
+preview_forward_removal() {
+    local count
+    forward_assert_owned || return 1
+    count=$(forward_rule_count) || return 1
+    printf '  • 端口转发规则 %s 条及配套的转发服务和定时器（如有）\n' "$count"
+}
+
+remove_selected() {
+    local proto="$1"
+    assert_base_dir_safe || return 1
+    warn "即将删除以下资源"
+    case "$proto" in
+        forward) preview_forward_removal || return 1 ;;
+        snell|hy2|vless)
+            state_installed "$(pkey "$proto")" || { err "该协议未安装"; return 1; }
+            preview_protocol_removal "$proto" || return 1 ;;
+        *) return 1 ;;
+    esac
+    confirm_removal || { info "已取消"; return 0; }
+    if [ "$proto" = forward ]; then forward_remove_all; else uninstall_protocol "$proto"; fi
+}
+
 forward_remove_all() {
     forward_teardown || return 1
     info "全部 PD-proxy 端口转发已删除"
 }
 
-# ============================================================
-# 卸载全部
-# ============================================================
-
-cleanup_managed_system_resources() {
-    local rc=0 owned expected actual bytes tmp unit script
-    if [ "$(state_get system bbr_sysctl_owned 2>/dev/null || true)" = 1 ]; then
-        if [ -f /etc/sysctl.d/99-pdproxy.conf ] && grep -q '^# PD-proxy owned resource$' /etc/sysctl.d/99-pdproxy.conf; then
-            rm -f /etc/sysctl.d/99-pdproxy.conf || rc=1
-            warn "已删除本脚本的 BBR sysctl 文件；当前运行时参数保持到重启或管理员重新加载 sysctl"
-        else
-            warn "BBR sysctl 文件已变化或缺失，无法安全自动恢复，已保留"
-        fi
-    elif [ -e /etc/sysctl.d/99-pdproxy.conf ]; then
-        warn "未记录 /etc/sysctl.d/99-pdproxy.conf 所有权，已保留"
+# 预检和实际删除共用白名单，避免遇到未知文件时才发现已经清理了转发。
+manager_files() {
+    local action="$1" entry forward
+    forward=$(forward_dir) || return 1
+    assert_base_dir_safe || return 1
+    if [ -L "$INSTALLED_BIN" ]; then
+        [ "$(readlink "$INSTALLED_BIN")" = "$BASE_DIR/install.sh" ] || { err "pd 入口指向未知目标"; return 1; }
+    elif [ -e "$INSTALLED_BIN" ]; then
+        err "拒绝删除非本脚本所有的入口"
+        return 1
     fi
-    if [ "$(state_get system tc_fq_applied 2>/dev/null || true)" = 1 ]; then
-        warn "tc fq 属于运行时变更且安装前 qdisc 未知，无法安全自动恢复；当前设置保留到重启或管理员调整"
+    [ -d "$BASE_DIR" ] || [ ! -e "$BASE_DIR" ] || return 1
+    for entry in "$BASE_DIR"/* "$BASE_DIR"/.[!.]* "$BASE_DIR"/..?*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        if [ "$entry" = "$forward" ] && [ "$action" = preview ]; then continue; fi
+        [ -f "$entry" ] && [ ! -L "$entry" ] || { err "状态目录存在未知文件或链接，拒绝删除"; return 1; }
+        case "${entry##*/}" in
+            update-history)
+                [ "$(head -n 1 "$entry")" = '# PD-proxy update history' ] \
+                    || { err "无法确认更新历史文件所有权"; return 1; } ;;
+            .pd-proxy-owned)
+                grep -Fxq 'PD-proxy owned resource' "$entry" || { err "管理目录所有权标记不匹配"; return 1; } ;;
+            state|install.sh|export.conf|.snell-version-*|.snell-v4-version-*) ;;
+            *) err "状态目录含未知资源，拒绝递归删除"; return 1 ;;
+        esac
+        if [ "$action" = delete ]; then rm -f "$entry" || return 1; fi
+    done
+    if [ "$action" = delete ]; then
+        [ ! -L "$INSTALLED_BIN" ] || rm -f "$INSTALLED_BIN" || return 1
+        [ ! -d "$BASE_DIR" ] || rmdir "$BASE_DIR" || return 1
     fi
-
-    unit="$SYSTEMD_DIR/pd-bbr-apply.service"; script=/usr/local/bin/pd-bbr-apply.sh
-    if [ "$(state_get system bbr_persist_owned 2>/dev/null || true)" = 1 ]; then
-        if unit_is_pd_owned "$unit" && grep -q '^# PD-proxy owned resource$' "$script" 2>/dev/null; then
-            systemctl disable --now pd-bbr-apply.service >/dev/null 2>&1 || true
-            rm -f "$unit" "$script" || rc=1
-            systemctl daemon-reload >/dev/null 2>&1 || rc=1
-        else
-            warn "BBR 持久化 unit/脚本已变化，无法确认所有权，已保留"
-        fi
-    elif [ -e "$unit" ] || [ -e "$script" ]; then
-        warn "未记录 BBR 持久化资源所有权，已保留"
-    fi
-
-    if [ "$(state_get system mss_owned 2>/dev/null || true)" = 1 ]; then
-        if command -v iptables >/dev/null 2>&1; then
-            if iptables -t mangle -C FORWARD -p tcp --tcp-flags SYN,RST SYN -m comment --comment PD-proxy:mss -j TCPMSS --clamp-mss-to-pmtu >/dev/null 2>&1; then
-                iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -m comment --comment PD-proxy:mss -j TCPMSS --clamp-mss-to-pmtu || rc=1
-            else
-                warn "未找到带 PD-proxy 标记的 MSS rule；未标记规则所有权不可证明，已保留"
-            fi
-        else
-            warn "缺少 iptables，无法安全清理本脚本的 MSS rule；已保留"
-        fi
-    fi
-
-    if [ "$(state_get system speedtest_owned 2>/dev/null || true)" = 1 ]; then
-        expected=$(state_get system speedtest_sha256 2>/dev/null || true)
-        actual=$(sha256_file "$SPEEDTEST_BIN" 2>/dev/null || true)
-        if [ -n "$expected" ] && [ "$actual" = "$expected" ]; then
-            if [ ! -L "$SPEEDTEST_BIN" ] && [ -f "$SPEEDTEST_BIN" ]; then
-                rm -f "$SPEEDTEST_BIN" || rc=1
-            else
-                rc=1
-            fi
-        else
-            warn "speedtest 二进制已变化，无法确认仍是本脚本安装的版本，已保留"
-        fi
-    fi
-
-    if [ "$(state_get system swap_owned 2>/dev/null || true)" = 1 ]; then
-        expected=$(state_get system swap_bytes 2>/dev/null || true)
-        bytes=$(stat -c%s /swapfile 2>/dev/null || echo "")
-        if [ -f /swapfile ] && [ -n "$expected" ] && [ "$bytes" = "$expected" ] \
-            && [ "$(grep -c '^/swapfile none swap sw 0 0$' /etc/fstab 2>/dev/null || true)" = 1 ]; then
-            swapoff /swapfile >/dev/null 2>&1 || rc=1
-            if [ "$rc" = 0 ]; then
-                tmp=$(mktemp /etc/.fstab.pd.XXXXXX) || return 1
-                awk '$0 != "/swapfile none swap sw 0 0" { print }' /etc/fstab > "$tmp" || { rm -f "$tmp"; return 1; }
-                atomic_write_file /etc/fstab 644 < "$tmp" || rc=1
-                rm -f "$tmp"
-                [ "$rc" != 0 ] || rm -f /swapfile || rc=1
-            fi
-        else
-            warn "swapfile 大小或 fstab 记录已变化，无法安全自动恢复，已保留"
-        fi
-    elif [ -e /swapfile ]; then
-        warn "/swapfile 并非状态中记录的本脚本资源，已保留"
-    fi
-
-    if [ "$(state_get system xanmod_repo_owned 2>/dev/null || true)" = 1 ]; then
-        if grep -q '^# PD-proxy owned resource$' /etc/apt/sources.list.d/xanmod-release.list 2>/dev/null; then
-            rm -f /etc/apt/sources.list.d/xanmod-release.list || rc=1
-        else
-            warn "XanMod 源文件已变化，已保留"
-        fi
-    fi
-    if [ "$(state_get system xanmod_key_owned 2>/dev/null || true)" = 1 ]; then
-        expected=$(state_get system xanmod_key_sha256 2>/dev/null || true)
-        actual=$(sha256_file /etc/apt/keyrings/xanmod-archive-keyring.gpg 2>/dev/null || true)
-        if [ -n "$expected" ] && [ "$actual" = "$expected" ]; then
-            rm -f /etc/apt/keyrings/xanmod-archive-keyring.gpg || rc=1
-        else
-            warn "XanMod keyring 已变化，已保留"
-        fi
-    fi
-    if dpkg-query -W 'linux-xanmod*' >/dev/null 2>&1; then
-        warn "XanMod 内核包不会由 remove-all 自动删除；自动删除当前/启动内核不安全"
-    fi
-    [ ! -e /etc/sysctl.conf.pdproxy.bak ] || warn "历史 /etc/sysctl.conf.pdproxy.bak 所有权不可证明，已保留"
-    return "$rc"
 }
 
 remove_all() {
-    echo -e "${RED}⚠ 即将卸载本脚本记录的代理协议、入口和可确认所有权的系统资源${RESET}"
-    if [ "${PD_YES:-}" = "1" ] || [ "${1:-}" = "--yes" ]; then
-        info "自动确认 (--yes)"
-    else
-        echo -n "确认？输入 yes: "
-        read -r confirm || confirm=""
-        [ "$confirm" = "yes" ] || { info "已取消"; return 0; }
-    fi
-
-    local proto failed=0 target entry
+    local proto shadow_dir
+    manager_files preview || return 1
     # 状态文件也保存旧版协议的端口和防火墙归属，整机清理前先核对。
     if [ -f "$STATE_FILE" ] && ! awk -v known=" $ALL_PROTOS forward " '
         !index(known, " " $1 " ") {
@@ -6217,90 +5379,54 @@ remove_all() {
         err "无法确认所有已安装协议均受当前版本管理，已取消全部卸载。可单独卸载当前协议，旧协议请用原版本处理。"
         return 1
     fi
-    if ! forward_remove_all; then
-        err "端口转发清理失败；保留 PD-proxy 状态和入口以便重试"
-        return 1
-    fi
+    warn "完全卸载 PD-proxy 将删除以下资源"
     for proto in $ALL_PROTOS; do
         if state_installed "$(pkey "$proto")"; then
-            if ! uninstall_protocol "$proto"; then
-                err "$(pname "$proto") 卸载失败；保留 PD-proxy 状态和入口以便重试"
-                failed=1
-            fi
+            preview_protocol_removal "$proto" || return 1
         elif [ -e "$(pdir "$proto")" ] || [ -L "$(pdir "$proto")" ] \
             || [ -e "$SYSTEMD_DIR/$(psvc "$proto").service" ] || [ -L "$SYSTEMD_DIR/$(psvc "$proto").service" ]; then
             err "发现状态外的 $(pname "$proto") 资源，拒绝猜测所有权或删除"
-            failed=1
+            return 1
         fi
     done
-    if ! state_installed snell && { [ -e /opt/shadowtls ] || [ -L /opt/shadowtls ] \
+    shadow_dir=$(pdir shadowtls) || return 1
+    [ -n "$shadow_dir" ] || return 1
+    if ! state_installed snell && { [ -e "$shadow_dir" ] || [ -L "$shadow_dir" ] \
         || [ -e "$SYSTEMD_DIR/shadowtls-snell.service" ] || [ -L "$SYSTEMD_DIR/shadowtls-snell.service" ]; }; then
         err "发现状态外的 ShadowTLS 资源，拒绝删除"
-        failed=1
+        return 1
     fi
     if ! state_installed hy2 && { [ -e "$SYSTEMD_DIR/pd-hy2-hop.service" ] || [ -L "$SYSTEMD_DIR/pd-hy2-hop.service" ]; }; then
         err "发现状态外的 HY2 hop unit，拒绝删除"
-        failed=1
-    fi
-    [ "$failed" -eq 0 ] || return 1
-    cleanup_managed_system_resources || return 1
-
-    if [ -L "$INSTALLED_BIN" ]; then
-        target=$(readlink "$INSTALLED_BIN")
-        [ "$target" = "$BASE_DIR/install.sh" ] || { err "拒绝删除目标未知的 pd 符号链接: $INSTALLED_BIN -> $target"; return 1; }
-        rm -f "$INSTALLED_BIN" || return 1
-    elif [ -e "$INSTALLED_BIN" ]; then
-        err "拒绝删除非本脚本所有的入口: $INSTALLED_BIN"
         return 1
     fi
-
-    [ ! -L "$BASE_DIR" ] || { err "拒绝删除符号链接状态目录: $BASE_DIR"; return 1; }
-    if [ -d "$BASE_DIR" ]; then
-        for entry in "$BASE_DIR"/* "$BASE_DIR"/.[!.]* "$BASE_DIR"/..?*; do
-            [ -e "$entry" ] || continue
-            case "$(basename "$entry")" in
-                update-history)
-                    [ ! -L "$entry" ] && [ -f "$entry" ] && [ "$(head -n 1 "$entry")" = '# PD-proxy update history' ] \
-                        || { err "无法确认更新历史文件所有权"; return 1; }
-                    rm -f "$entry" || return 1 ;;
-                state|install.sh|export.conf|.pd-proxy-owned|.snell-version-*|.snell-v4-version-*) rm -f "$entry" || return 1 ;;
-                *) err "状态目录含未知资源，拒绝递归删除: $entry"; return 1 ;;
-            esac
-        done
-        rmdir "$BASE_DIR" || { err "状态目录非空，已保留: $BASE_DIR"; return 1; }
+    preview_forward_removal || return 1
+    echo '  • 管理脚本、pd 入口、状态、导出文件及更新历史'
+    if [ -f "$STATE_FILE" ] && grep -q '^system ' "$STATE_FILE"; then
+        warn "检测到旧版系统调优记录。已有网络设置、测速工具、内核、软件源及 Swap 将保留，管理记录会删除。"
     fi
-    info "PD-proxy 管理且所有权可确认的资源已卸载；上述保留项需管理员复核"
+    if [ "${1:-}" = --yes ] || { [ "${1:-}" != --menu ] && [ "${PD_YES:-}" = 1 ]; }; then
+        info "自动确认 (--yes)"
+    elif ! confirm_removal; then
+        info "已取消"
+        [ "${1:-}" != --menu ] || return 3
+        return 0
+    fi
+
+    forward_remove_all || { err "转发清理失败，保留管理入口"; return 1; }
+    for proto in $ALL_PROTOS; do
+        state_installed "$(pkey "$proto")" || continue
+        # 条件中的函数会继承 errexit 抑制。新 Bash 沿用外层写锁，确保中途错误触发回滚。
+        run_write_locked uninstall_protocol "$proto" || { err "$(pname "$proto") 卸载失败，保留管理入口"; return 1; }
+    done
+    manager_files delete || return 1
+    info "已卸载 PD-proxy 管理的协议、转发和脚本"
     return 0
 }
 
 # ============================================================
 # 入口
 # ============================================================
-
-# 交互式协议选择
-pick_proto() {
-    local action="$1" func="$2" mode="${3:-read}"
-    echo ""
-    echo "选择要${action}的协议:"
-    local -a _picks=()
-    for p in $ALL_PROTOS; do
-        if state_installed "$(pkey "$p")"; then
-            _picks+=("$p")
-            echo "  ${#_picks[@]}) $(pname "$p")"
-        fi
-    done
-    [ ${#_picks[@]} -eq 0 ] && { warn "没有已安装的协议"; return; }
-    echo -n "选择: "
-    read -r pick
-    [ "$pick" -ge 1 ] 2>/dev/null || { warn "无效选择"; return; }
-    local target="${_picks[$((pick - 1))]:-}"
-    [ -n "$target" ] || { warn "无效选择"; return; }
-    if [ "$mode" = write ]; then
-        run_write_locked "$func" "$target"
-    else
-        "$func" "$target"
-    fi
-}
 
 run_export() {
     detect_os; detect_arch; get_ip
@@ -6487,11 +5613,6 @@ doctor_run() {
         if pf_result=$(forward_runtime_status); then doctor_add forward ok "$pf_result"
         else doctor_add forward fail "$pf_result"; fi
     fi
-    if [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)" = bbr ]; then
-        doctor_add bbr ok "BBR 正在运行"
-    else
-        doctor_add bbr warn "BBR 未运行"
-    fi
     if [ "$json" = 1 ]; then
         printf '{"version":"%s","ok":%s,"checks":[' "$VERSION" "$([ "$_DOCTOR_FAILED" = 0 ] && echo true || echo false)"
         comma=""
@@ -6518,7 +5639,7 @@ doctor_protocol_extra() {
             if [ -r "$conf" ] && [ -n "$(conf_value psk "$conf" 2>/dev/null || true)" ]; then
                 doctor_add snell.config ok "snell.conf 可读且 PSK 存在"
                 if [ "$(snell_installed_major)" = 6 ] && [ "$(snell_current_mode)" = unsafe-raw ]; then
-                    doctor_add snell.mode warn "unsafe-raw 未启用 Snell 加密。使用 ShadowTLS 的旧节点可在 Snell 深入管理 [11] 迁移到 unshaped"
+                    doctor_add snell.mode warn "unsafe-raw 未启用 Snell 加密。使用 ShadowTLS 的旧节点可在 Snell 管理 [7] 迁移到 unshaped"
                 fi
             else
                 doctor_add snell.config fail "snell.conf 或 PSK 缺失"
@@ -6583,7 +5704,8 @@ pd_static_self_test() {
         vless_get_version vless_download vless_configure vless_output vless_test_config vless_probe_target vless_reconfigure menu_vless_edit \
         forward_change forward_runtime_load forward_compile forward_check_live menu_forwarding \
         github_release_version release_failure_hint transaction_restore retain_recovery menu_config_output \
-        check_updates inspect_update menu_update_center manager_latest_version stage_protocol_binary shadowtls_installed_version \
+        check_updates query_updates display_updates inspect_update menu_update_center manager_latest_version stage_protocol_binary shadowtls_installed_version \
+        menu_remove remove_selected manager_files remove_all print_surge_nodes \
         doctor_run doctor_protocol doctor_protocol_extra; do
         if ! declare -F "$fn" >/dev/null 2>&1; then
             err "self-test: 缺少函数 $fn"
@@ -6760,30 +5882,27 @@ menu_vless_config() {
 }
 
 menu_install() {
-    local cc proto
-    local -a protocols
-    read -r -a protocols <<< "$ALL_PROTOS"
+    local cc proto detail choices=B i=0
+    local -a protocols=()
     ui_page '安装协议'
-    ui_option 1 'Snell        ' "$CYAN" 'v4 / v5 / v6'
-    ui_option 2 'Hysteria2    ' "$CYAN" 'Surge / SR'
-    ui_option 3 'VLESS Reality' "$CYAN" 'TCP + Vision'
+    for proto in $ALL_PROTOS; do
+        i=$((i + 1)); protocols[$i]="$proto"; choices+=" $i"
+        case "$proto" in
+            snell) detail="v4 / v5 / v6" ;;
+            hy2) detail="可选端口跳跃" ;;
+            vless) detail="TCP + Vision" ;;
+        esac
+        ui_option "$i" "$(pname "$proto")" "$CYAN" "$detail"
+    done
     ui_nav 返回主菜单
     ui_prompt
-    menu_choice cc "1 2 3 B" "" || return $?
-    proto="${protocols[$((cc - 1))]}"
-    if state_installed "$proto"; then
+    menu_choice cc "$choices" || return $?
+    proto="${protocols[$cc]}"
+    if state_installed "$(pkey "$proto")"; then
         info "$(pname "$proto") 已安装，请从管理协议修改配置，或从更新中心升级"
         return 0
     fi
-    case "$cc" in
-        1) menu_snell_config || return $? ;;
-        2) menu_hy2_config || return $? ;;
-        3) menu_vless_config || return $? ;;
-        [Bb]) return 1 ;;
-        [Qq]) info "再见 👋"; exit 0 ;;
-        *) warn "无效选择" ;;
-    esac
-    return 0
+    "menu_${proto}_config"
 }
 
 menu_config_output() {
@@ -6814,31 +5933,44 @@ menu_vless_edit() {
     run_write_locked vless_reconfigure "$dest" "$names" "$fp" "$VL_DEST" "$VL_NAMES" "$VL_FP"
 }
 
+menu_service() {
+    local proto="$1" cc
+    ui_page "$(pname "$proto") / 服务管理"
+    ui_option 1 重启服务
+    ui_option 2 停止服务 "$YELLOW"
+    ui_option 3 启动服务
+    ui_nav
+    ui_prompt
+    menu_choice cc "1 2 3 B" || return $?
+    case "$cc" in
+        1) menu_action run_write_locked restart_service "$proto" ;;
+        2) menu_action run_write_locked stop_service "$proto" ;;
+        3) menu_action run_write_locked start_service "$proto" ;;
+    esac
+}
+
 menu_protocol_manage_generic() {
-    local proto="$1" cc choices="1 2 3 4 5 6 7 B"
-    [ "$proto" != vless ] || choices="1 2 3 4 5 6 7 8 B"
+    local proto="$1" cc choices="1 3 4 5 9 B"
+    [ "$proto" != vless ] || choices+=" 2"
     while true; do
         ui_page "$(pname "$proto") 管理"
-        ui_pair 1 查看配置 2 升级服务端
-        ui_pair 3 重启服务 4 停止服务 "$YELLOW"
-        ui_pair 5 启动服务 6 查看日志
-        ui_option 7 卸载协议 "$RED"
-        [ "$proto" != vless ] || ui_option 8 '修改目标、SNI 和指纹' "$CYAN"
+        printf '  %s  /  端口 %s\n\n' "$(ui_service_state "$(psvc "$proto")")" "$(state_get "$(pkey "$proto")" port)"
+        ui_option 1 查看客户端配置
+        [ "$proto" != vless ] || ui_option 2 '修改目标、SNI 和指纹'
+        ui_option 3 更新服务端
+        ui_option 4 服务管理
+        ui_option 5 查看日志
+        ui_option 9 卸载协议 "$RED"
         ui_nav
         ui_prompt
-        menu_choice cc "$choices" "" || return $?
+        menu_choice cc "$choices" || return $?
         case "$cc" in
             1) menu_action menu_config_output "$proto" ;;
-            2) menu_action menu_confirm_update "$proto" ;;
-            3) menu_action run_write_locked restart_service "$proto" ;;
-            4) menu_action run_write_locked stop_service "$proto" ;;
-            5) menu_action run_write_locked start_service "$proto" ;;
-            6) menu_action show_log "$proto" ;;
-            7) menu_action run_write_locked uninstall_protocol "$proto"; return 1 ;;
-            8) menu_action menu_vless_edit ;;
-            [Bb]) return 1 ;;
-            [Qq]) info "再见 👋"; exit 0 ;;
-            *) warn "无效选择" ;;
+            2) menu_action menu_vless_edit ;;
+            3) menu_action menu_confirm_update "$proto" ;;
+            4) menu_service "$proto" || true ;;
+            5) menu_action show_log "$proto" ;;
+            9) menu_action run_write_locked remove_selected "$proto"; return 1 ;;
         esac
     done
 }
@@ -6878,7 +6010,7 @@ menu_snell_manage() {
         port=$(state_get snell port 2>/dev/null || true)
         sts="未启用"; [ -f "$SYSTEMD_DIR/shadowtls-snell.service" ] && sts="已启用"
         ui_page "Snell v${major} 管理"
-        printf '  %b%s%b  /  端口 %s\n' "$BOLD" "${version:-未知}" "$RESET" "${port:-未知}"
+        printf '  %b%s%b  /  端口 %s  /  %s\n' "$BOLD" "${version:-未知}" "$RESET" "${port:-未知}" "$(ui_service_state snell)"
         printf '  ShadowTLS  %s\n' "$sts"
         mode=""
         if [ "$major" = 6 ]; then
@@ -6886,46 +6018,56 @@ menu_snell_manage() {
             snell_show_mode "$mode"
         fi
         ui_section '配置与服务'
-        ui_pair 1 查看状态与配置 2 '输出 Surge 配置'
-        ui_pair 3 '启用 ShadowTLS' 4 '修改 ShadowTLS'
-        ui_pair 5 '关闭 ShadowTLS' 6 '升级服务端（当前大版本）'
-        ui_pair 7 重启服务 8 '停止 / 启动' "$YELLOW"
-        ui_pair 9 查看日志 10 '卸载 Snell' "$RED"
-        choices="1 2 3 4 5 6 7 8 9 10 B"
-        if [ "$mode" = unsafe-raw ] && [ -f "$SYSTEMD_DIR/shadowtls-snell.service" ]; then
-            ui_option 11 '启用 Snell 加密' "$CYAN" '转为 unshaped'
-            choices+=" 11"
-        elif [[ "$mode" = default || "$mode" = unshaped ]] && [ "$sts" = 未启用 ] &&
-            [ "$(state_get snell shadowtls_enabled)" = 0 ]; then
-            ui_option 11 'Snell v6 直连模式管理'
-            choices+=" 11"
+        choices="1 4 5 6 9 B"
+        ui_option 1 查看客户端配置
+        if [ "$sts" = 已启用 ]; then
+            ui_option 2 '修改 ShadowTLS'
+            ui_option 3 '关闭 ShadowTLS'
+            choices+=" 2 3"
+        else
+            if [[ "$mode" = default || "$mode" = unshaped ]] && [ "$(state_get snell shadowtls_enabled)" = 0 ]; then
+                ui_option 2 'Snell v6 直连模式管理'
+                choices+=" 2"
+            fi
+            ui_option 3 '启用 ShadowTLS'
+            choices+=" 3"
         fi
+        ui_option 4 '更新服务端（当前大版本）'
+        ui_option 5 服务管理
+        ui_option 6 查看日志
+        if [ "$mode" = unsafe-raw ] && [ "$sts" = 已启用 ]; then
+            ui_option 7 '启用 Snell 加密' "$CYAN" '转为 unshaped'
+            choices+=" 7"
+        fi
+        ui_option 9 '卸载 Snell' "$RED"
         ui_nav
         ui_prompt
-        menu_choice cc "$choices" "" || return $?
+        menu_choice cc "$choices" || return $?
         case "$cc" in
-            1) show_status; menu_action menu_config_output snell ;;
-            2) menu_action menu_config_output snell ;;
-            3) menu_prompt_shadowtls_options 0 || return $?; menu_action run_write_locked snell_enable_shadowtls ;;
-            4) menu_prompt_shadowtls_options 1 || return $?; menu_action run_write_locked snell_reconfigure_shadowtls ;;
-            5)
-                echo -ne "  确认关闭ShadowTLS并恢复普通Snell？输入yes: "; read -r confirm
-                if [ "$confirm" = yes ]; then menu_action run_write_locked snell_disable_shadowtls; else info "已取消"; fi ;;
-            6) menu_action menu_confirm_update snell ;;
-            7) menu_action run_write_locked restart_service snell ;;
-            8)
-                if systemctl is-active --quiet snell 2>/dev/null; then
-                    menu_action run_write_locked stop_service snell
+            1) menu_action menu_config_output snell ;;
+            2)
+                if [ "$sts" = 已启用 ]; then
+                    menu_prompt_shadowtls_options 1 || continue
+                    menu_action run_write_locked snell_reconfigure_shadowtls
                 else
-                    menu_action run_write_locked start_service snell
-                fi ;;
-            9) menu_action show_log snell ;;
-            10) menu_action run_write_locked uninstall_protocol snell; return 1 ;;
-            11)
-                if [ "$mode" != unsafe-raw ]; then
                     menu_action menu_snell_direct_mode "$mode"
-                    continue
-                fi
+                fi ;;
+            3)
+                if [ "$sts" = 已启用 ]; then
+                    printf '  确认关闭 ShadowTLS 并恢复直连？输入 yes: '
+                    if IFS= read -r confirm && [ "$confirm" = yes ]; then
+                        menu_action run_write_locked snell_disable_shadowtls
+                    else
+                        info "已取消"
+                    fi
+                else
+                    menu_prompt_shadowtls_options 0 || continue
+                    menu_action run_write_locked snell_enable_shadowtls
+                fi ;;
+            4) menu_action menu_confirm_update snell ;;
+            5) menu_service snell || true ;;
+            6) menu_action show_log snell ;;
+            7)
                 warn "将重启 Snell 和 ShadowTLS，现有连接会中断。服务或监听检查失败时自动尝试回滚。"
                 echo "  成功后，所有客户端都要改为 unshaped 才能重新连接，请准备好独立的管理通道。"
                 printf '  确认迁移？输入 yes 继续，默认取消: '
@@ -6934,20 +6076,18 @@ menu_snell_manage() {
                 else
                     info "已取消"
                 fi ;;
-            [Bb]) return 1 ;;
-            [Qq]) info "再见 👋"; exit 0 ;;
-            *) warn "无效选择" ;;
+            9) menu_action run_write_locked remove_selected snell; return 1 ;;
         esac
     done
 }
 
 menu_manage() {
-    local cc proto status name major
-    ui_page '协议管理'
+    local cc proto status name major choices="A a E e B"
+    ui_page '管理协议'
     local i=0
     local -a protocols=()
     for proto in $ALL_PROTOS; do
-        protocols+=("$proto"); i=$((i + 1)); name=$(pname "$proto")
+        protocols+=("$proto"); i=$((i + 1)); choices+=" $i"; name=$(pname "$proto")
         if state_installed "$(pkey "$proto")"; then
             status="${GREEN}已安装${RESET}"
             if [ "$proto" = snell ]; then
@@ -6964,9 +6104,11 @@ menu_manage() {
     ui_pair A 查看全部配置 E 导出配置
     ui_nav 返回主菜单
     ui_prompt
-    menu_choice cc "1 2 3 A a E e B" "" || return $?
+    menu_choice cc "$choices" || return $?
     case "$cc" in
-        [1-3])
+        [Aa]) menu_action menu_config_output ;;
+        [Ee]) menu_action run_write_locked run_export ;;
+        *)
             proto="${protocols[$((cc - 1))]}"
             state_installed "$(pkey "$proto")" || { warn "$(pname "$proto")未安装，请先从安装协议进入"; return 0; }
             if [ "$proto" = snell ]; then
@@ -6974,33 +6116,7 @@ menu_manage() {
             else
                 menu_protocol_manage_generic "$proto" || true
             fi ;;
-        [Aa]) menu_action menu_config_output ;;
-        [Ee]) menu_action run_write_locked run_export ;;
-        [Bb]) return 1 ;;
-        [Qq]) info "再见 👋"; exit 0 ;;
-        *) warn "无效选择" ;;
     esac
-    return 0
-}
-
-menu_view() {
-    echo -e "  ${MAGENTA}查看配置${RESET}"
-    echo -e "  [1] 单协议配置行                    "
-    echo -e "  [2] 全部协议配置                    "
-    echo -e "  [3] 导出配置文件                    "
-    echo -e "  [B] ${DIM}返回主菜单${RESET}                     "
-    echo ""
-    echo -ne "  选择: "
-    menu_choice cc "1 2 3 B" "" || return $?
-    case "$cc" in
-        1) menu_action pick_proto "配置" menu_config_output ;;
-        2) menu_action menu_config_output ;;
-        3) menu_action run_write_locked run_export ;;
-        [Bb]) return 1 ;;
-        [Qq]) info "再见 👋"; exit 0 ;;
-        *) warn "无效选择" ;;
-    esac
-    return 0
 }
 
 forward_show_rules() {
@@ -7127,24 +6243,47 @@ menu_forwarding() {
     done
 }
 
-menu_system() {
-    local cc
-    ui_page '诊断与系统工具'
-    ui_option 1 只读诊断
-    ui_option 2 'BBR 优化'
-    ui_option 3 '安装 / 升级 BBRv3 内核' "$YELLOW"
-    ui_option 4 卸载全部协议 "$RED"
-    ui_nav 返回主菜单
+menu_remove_protocol() {
+    local proto cc i=0 choices=B
+    local -a protocols=()
+    ui_page '卸载指定协议'
+    for proto in $ALL_PROTOS; do
+        state_installed "$(pkey "$proto")" || continue
+        i=$((i + 1)); choices+=" $i"; protocols[$i]="$proto"
+        ui_option "$i" "$(pname "$proto")"
+    done
+    if [ "$i" = 0 ]; then info "暂无已安装协议"; menu_pause; return 0; fi
+    ui_nav
     ui_prompt
-    menu_choice cc "1 2 3 4 B" || return $?
-    case "$cc" in
-        1) menu_action doctor_run 0 ;;
-        2) menu_action run_write_locked enable_bbr ;;
-        3) menu_action run_write_locked enable_bbrv3_kernel ;;
-        4) menu_action run_write_locked remove_all ;;
+    menu_choice cc "$choices" || return $?
+    menu_action run_write_locked remove_selected "${protocols[$cc]}"
+}
+
+menu_remove_all() {
+    local rc=0
+    run_write_locked remove_all --menu || rc=$?
+    case "$rc" in
+        0) exit 0 ;; # 已删除管理入口，不能继续操作旧菜单。
+        3) _PD_MENU_CANCELLED=1; return 2 ;;
+        *) return "$rc" ;;
     esac
 }
 
+menu_remove() {
+    local cc
+    ui_page '卸载管理'
+    ui_option 1 卸载指定协议
+    ui_option 2 清除全部端口转发 "$YELLOW"
+    ui_option 3 '完全卸载 PD-proxy' "$RED"
+    ui_nav 返回主菜单
+    ui_prompt
+    menu_choice cc "1 2 3 B" || return $?
+    case "$cc" in
+        1) menu_remove_protocol || true ;;
+        2) menu_action run_write_locked remove_selected forward ;;
+        3) menu_action menu_remove_all ;;
+    esac
+}
 
 menu_confirm_update() {
     local component="$1" offer="${2:-}" current target channel name answer
@@ -7184,33 +6323,35 @@ menu_confirm_update() {
 }
 
 menu_update_center() {
-    local cc refresh=1
-    local -a update_choices=() update_offers=() update_rows=()
+    local cc refresh=all choices
+    local -a results=() update_choices=() update_offers=()
     while true; do
-        if [ "$refresh" = 1 ]; then
-            check_updates menu || warn "部分查询失败，其他组件仍可更新"
-            refresh=0
-        else
-            ui_page '更新中心 / 上次检查'
-            printf '%s\n' "${update_rows[@]}"
+        ui_page '更新中心'
+        if [ -n "$refresh" ]; then
+            if [ "$refresh" = failed ]; then info "正在重试失败项目…"; else info "正在检查版本…"; fi
+            query_updates "$refresh"
+            refresh=""
+        fi
+        choices="R r H h B"
+        update_choices=(); update_offers=()
+        if ! display_updates menu; then
+            ui_option F '重试失败项目' "$YELLOW"
+            choices+=" F f"
         fi
         ui_section '最近更新'
         show_update_history 1 panel
         echo
-        ui_pair 1 重新检查 H 更新历史
+        ui_pair R 重新检查 H 更新历史
         ui_nav
-        ui_prompt '请选择编号，更新前会再次确认'
-        menu_choice cc "1 2 3 4 5 6 h H B" || return $?
+        ui_prompt '请选择，更新前会再次确认'
+        menu_choice cc "$choices" || return $?
         case "$cc" in
-            1) refresh=1 ;;
+            R|r) refresh=all ;;
+            F|f) refresh=failed ;;
             H|h) ui_page '最近 50 次成功更新'; show_update_history 50 panel; menu_pause ;;
             *)
-                if [ -n "${update_offers[$cc]:-}" ]; then
-                    menu_action menu_confirm_update "${update_choices[$cc]}" "${update_offers[$cc]}"
-                    [ "${_PD_MENU_CANCELLED:-0}" = 1 ] || refresh=1
-                else
-                    warn "该编号没有可执行的更新"
-                fi ;;
+                menu_action menu_confirm_update "${update_choices[$cc]}" "${update_offers[$cc]}"
+                [ "${_PD_MENU_CANCELLED:-0}" = 1 ] || refresh=all ;;
         esac
     done
 }
@@ -7221,16 +6362,18 @@ menu_main() {
         show_status panel
         ui_section '常用操作'
         ui_pair 1 安装协议 2 管理协议
-        ui_pair 3 端口转发 4 诊断与系统工具
-        ui_pair 5 更新中心 Q 退出 "$DIM"
+        ui_pair 3 端口转发 4 故障诊断
+        ui_pair 5 更新中心 6 卸载管理 "$RED"
+        ui_option Q 退出 "$DIM"
         ui_prompt
-        menu_choice cc "1 2 3 4 5" || break
+        menu_choice cc "1 2 3 4 5 6" || break
         case "$cc" in
             1) menu_action menu_install ;;
             2) while menu_manage; do :; done ;;
             3) menu_forwarding || true ;;
-            4) while menu_system; do :; done ;;
+            4) menu_action doctor_run 0 ;;
             5) menu_update_center || true ;;
+            6) while menu_remove; do :; done ;;
         esac
     done
 }
@@ -7254,7 +6397,7 @@ validate_cli_arity() {
     case "$action" in
         --install|-i|--uninstall|-r|--upgrade|-u|--restart|--stop|--start|--log|-l|--config|-c)
             [ "$#" -eq 2 ] || cli_usage_error "$action 需要且只接受一个协议参数" ;;
-        --config-all|--show|--status|-s|--export|--forward-refresh|--bbr|--bbrv3|--check-update|--update|--self-test)
+        --config-all|--show|--status|-s|--export|--forward-refresh|--check-update|--update|--self-test)
             [ "$#" -eq 1 ] || cli_usage_error "$action 不接受额外参数" ;;
         --doctor)
             [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && [ "${2:-}" = --json ]; } \
@@ -7359,10 +6502,6 @@ case "${1:-}" in
         check_root; run_write_locked forward_change refresh ""; exit $? ;;
     --export)
         check_root; run_write_locked run_export; exit $? ;;
-    --bbr)
-        check_root; detect_os; run_write_locked enable_bbr; exit $? ;;
-    --bbrv3)
-        check_root; detect_os; detect_arch; run_write_locked enable_bbrv3_kernel; exit $? ;;
     --check-update)
         detect_arch; check_updates; exit $? ;;
     --update)

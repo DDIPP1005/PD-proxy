@@ -3,7 +3,7 @@
 > 一个 `pd` 命令，部署和管理 Snell、Hysteria2、VLESS Reality 与 IPv4 / IPv6 端口转发。
 
 <p>
-  <kbd>v4.2.9</kbd>
+  <kbd>v4.3.0</kbd>
   <kbd>Debian / Ubuntu</kbd>
   <kbd>amd64 / arm64</kbd>
   <kbd>Surge / Shadowrocket</kbd>
@@ -13,16 +13,7 @@
 
 ---
 
-## 主要特点
-
-- **统一管理**：交互菜单与完整 CLI，安装、升级、启停、日志、配置集中处理。
-- **失败回滚**：安装、升级和 Snell 模式切换采用事务流程，验证失败自动尝试恢复。
-- **双栈支持**：支持 IPv4、IPv6 和双栈，只输出实际验证可用的地址。
-- **Snell 多版本**：安装时可选 v4、v5、v6，并按所选大版本自动解析官方最新资产。
-- **ShadowTLS 可切换**：安装时可启用，也可在 Snell 深入管理中后续启用、修改或关闭，无需重装 Snell。
-- **安全更新**：HTTPS 下载、可选 SHA-256 严格校验、原子写入和资源所有权保护。
-- **独立端口转发**：支持 IPv4、IPv6、域名和端口范围，可选 TCP、UDP 或 TCP+UDP，支持规则检查与开机恢复。
-- **一键诊断**：`pd --doctor` 检查服务、端口、监听族、防火墙和 BBR。
+安装、升级和模式切换失败时会尝试自动回滚。双栈节点分别检查 IPv4 和 IPv6，只导出已确认监听的地址族。运行 `sudo pd --doctor` 可检查本机服务和转发状态。
 
 ## 支持协议
 
@@ -85,9 +76,11 @@ sudo env PD_SNELL_MAJOR=6 PD_SNELL_V6_MODE=unshaped \
 未设置 `PD_SNELL_MAJOR` 时默认安装 v5。脚本优先从 Snell 官方英文发布说明中的真实下载资产解析所选大版本最新版；无法读取时再探测下载源，最后才使用上次成功缓存。要求官方最新版检测失败时直接停止，可设置 `PD_STRICT_LATEST=1`；需要固定具体版本时使用 `PD_SNELL_VERSION=vX.Y.Z`。
 
 > **旧节点更新提示**
+> v4.3.0 移除了 BBR、测速和内核管理。更新管理脚本无需重装协议。之前启用的系统调优会继续生效，完全卸载 PD-proxy 也会保留这些设置。
+>
 > 从 v4.2.9 起，脚本不再管理 AnyTLS。更新脚本会保留原服务、配置、证书和防火墙记录。新导出文件仅包含当前支持的协议。如果仍需管理或卸载旧服务，请先使用 [v4.2.8 脚本](https://github.com/DDIPP1005/PD-proxy/blob/6bd13551ff5a4d722e38bbb488db83c53925fd85/install.sh) 处理。
 
-本版改动与升级注意事项见 [v4.2.9 发布说明](RELEASE_NOTES.md)。
+本版改动与升级注意事项见 [v4.3.0 发布说明](RELEASE_NOTES.md)。
 
 ## 交互界面
 
@@ -96,7 +89,7 @@ sudo env PD_SNELL_MAJOR=6 PD_SNELL_V6_MODE=unshaped \
 宽屏首页示例
 
 ```text
-  PD-proxy    管理脚本 v4.2.9
+  PD-proxy    管理脚本 v4.3.0
 
   服务概览
   协议              状态        端口     服务端版本
@@ -104,24 +97,29 @@ sudo env PD_SNELL_MAJOR=6 PD_SNELL_V6_MODE=unshaped \
     unshaped  /  ShadowTLS 运行中
   Hysteria2         运行中      443      v2.14.1
   VLESS Reality     未安装      –        –
+  端口转发  2 条规则
+  代理可用性需用真实客户端验证
 
   常用操作
   [1] 安装协议            [2] 管理协议
-  [3] 端口转发            [4] 诊断与系统工具
-  [5] 更新中心            [Q] 退出
+  [3] 端口转发            [4] 故障诊断
+  [5] 更新中心            [6] 卸载管理
+  [Q] 退出
 ```
 
 可用 `sudo env NO_COLOR=1 pd` 关闭颜色。输出到管道或文件时自动去色。
 
 菜单支持 `B` 返回、`Q` 退出。有默认值的选项可直接回车。无效编号会重新提示，端口、域名和转发字段输错后只重填当前项，保留其他输入。交互操作结束后等待回车，再返回菜单。命令行调用不增加等待。
 
-在“管理协议”里选择“升级服务端”也会先显示版本和影响，等待确认。只读诊断位于“诊断与系统工具 → 只读诊断”。
+- **[2] 管理协议** 中可查看客户端配置、更新服务端、查看日志和卸载单个协议。启动、停止和重启放在“服务管理”中。Snell 按当前模式显示操作，VLESS 可编辑目标、SNI 和指纹。
+- **[4] 故障诊断** 直接执行只读检查。
+- **[6] 卸载管理** 可选择卸载指定协议、清除全部端口转发或完全卸载。脚本先检查所选资源并显示范围，输入 `yes` 才执行。卸载 Snell 包含其 ShadowTLS，卸载 Hysteria2 包含其端口跳跃。完全卸载还会删除转发规则、管理脚本、入口、状态、导出和更新历史。各项按顺序执行，发生错误时请核实已完成的操作。
 
 ## 更新中心
 
-运行 `sudo pd`，选择 **[5] 更新中心**。进入后只检查版本。选择带编号的可更新组件，查看当前版本、目标版本、发布类型和预计中断范围。输入 `y` 确认，直接回车取消。`1` 重新检查，`H` 查看最近 50 次成功更新，`B` 返回。
+运行 `sudo pd`，选择 **[5] 更新中心**。进入后并行检查管理脚本和已安装组件，按固定顺序列出结果。选择带编号的可更新组件，查看当前版本、目标版本、发布类型和预计中断范围。输入 `y` 确认，直接回车取消。`F` 只重试失败项目，`R` 重新检查全部，`H` 查看最近 50 次成功更新，`B` 返回。
 
-如果只想知道有没有新版，运行 `sudo pd --check-update`。它按组件显示查询结果，无需停服。部分来源无法访问时，其他结果仍会显示，命令返回非零。服务端版本来自本机安装记录，ShadowTLS 通过已安装的程序查询版本。首次安装前的组件显示为“未安装”。
+如果只想知道有没有新版，运行 `sudo pd --check-update`。它按组件显示查询结果，无需停服。部分来源无法访问时，其他结果仍会显示，命令返回非零。服务端版本来自本机安装记录，ShadowTLS 通过已安装的程序查询版本。未安装的组件会隐藏。
 
 **命令行会直接执行指定操作**，请选择需要的一行。更新中心会在执行前再次核对目标版本。
 
@@ -137,7 +135,7 @@ sudo env PD_SNELL_MAJOR=6 PD_SNELL_V6_MODE=unshaped \
 
 - Snell v6 允许 Beta、RC。脚本会识别发布说明和版本后缀。只有数字版本号、缺少明确发布标注时，v6 显示“发布类型待确认”。检查和升级需要能确认官方版本，或显式指定 `PD_SNELL_VERSION`。首次安装仍支持下载源探测和缓存回退。
 - Hysteria2 从 [HyNetworks/hysteria](https://github.com/HyNetworks/hysteria/releases/latest) 查询最新正式版，只接受 `app/v2.x.y` 标签。旧脚本因仓库迁移而查询失败时，将管理脚本更新到 v4.2.4 或更高版本，再执行 `sudo pd --check-update`。无需重装或重启 Hysteria2。
-- ShadowTLS、Hysteria2 和 Xray查询 GitHub 发布信息时最多跟随三次 HTTPS 跳转。传输中断或版本标签异常会阻止该组件继续安装或升级。更新中心会提示域名解析、连接、超时、请求失败或标签格式等问题。
+- ShadowTLS、Hysteria2 和 Xray 查询 GitHub 发布信息时最多跟随三次 HTTPS 跳转。传输中断或版本标签异常会阻止该组件继续安装或升级。更新中心会提示域名解析、连接、超时、请求失败或标签格式等问题。
 - 版本相同会跳过，目标更旧会拒绝降级。执行升级前先下载并校验候选程序，备份完成后切换。启动、端口或监听地址族验证失败时自动尝试回滚。生产验收仍需真实客户端握手或代理请求。
 - 历史记录位于 `/opt/pd/update-history`，只记录成功更新的 UTC 时间、组件和版本变化。安装前及旧版的历史不会补录。
 
@@ -166,8 +164,7 @@ sudo env PD_SNELL_MAJOR=6 PD_SNELL_V6_MODE=unshaped \
 | `pd --log <协议>` | 查看日志 | 普通用户 |
 | `pd --doctor [--json]` | 只读诊断 | 建议 Root |
 | `pd --export` | 导出配置到 `/opt/pd/export.conf` | Root |
-| `pd --bbr` / `pd --bbrv3` | 启用 BBR / 安装 BBRv3 内核 | Root |
-| `pd --remove-all --yes` | 删除可确认由脚本管理的资源 | Root |
+| `pd --remove-all` | 预检并确认后完全卸载，追加 `--yes` 跳过确认 | Root |
 
 > `pd --upgrade` 更新代理程序；`pd --update` 更新管理脚本，两者用途不同。
 
@@ -185,7 +182,7 @@ sudo env PD_SNELL_MODE=shadowtls \
   pd --install snell
 ```
 
-已经安装 Snell 后，可运行 `sudo pd`，依次进入“协议管理 → Snell → Snell 深入管理”启用、修改或关闭 ShadowTLS。切换时保留 Snell 版本、PSK 和二进制；验证失败会回滚原模式。
+已经安装 Snell 后，可运行 `sudo pd`，进入“管理协议 → Snell”。直连时用 [3] 启用 ShadowTLS，启用后用 [2] 修改或 [3] 关闭。切换时保留 Snell 版本、PSK 和二进制；验证失败会回滚原模式。
 
 Snell v6 直连默认使用 `default`（加密和流量整形）。从 v4.2.3 开始，新装或新启用 ShadowTLS 时使用 `unshaped`，保留 Snell 加密，关闭流量整形。关闭 ShadowTLS 后恢复原直连模式。每次切换后，请按 `sudo pd --config snell` 的输出同步 Surge，避免公开包含凭据的配置。
 
@@ -193,19 +190,19 @@ Snell v6 直连默认使用 `default`（加密和流量整形）。从 v4.2.3 �
 
 关闭 ShadowTLS 后，如果想从 `unshaped` 改回 `default`，无需重装或手动编辑配置。
 
-1. 确认 Snell v6 正在运行，保留独立的管理连接。运行 `sudo pd`，进入“协议管理 → Snell → [11] Snell v6 直连模式管理”。
+1. 确认 Snell v6 正在运行，保留独立的管理连接。运行 `sudo pd`，进入“管理协议 → Snell → [2] Snell v6 直连模式管理”。
 2. 选择 **[1] default**（加密和流量整形，推荐）或 **[2] unshaped**（加密，关闭流量整形）。选择当前模式不会重启。切换模式需输入 `yes` 确认，直接回车取消。
 3. 确认后只重启 Snell，连接会短暂中断。端口、密钥、监听配置和服务端版本保持不变。重启、监听检查或状态保存失败时，脚本会尝试恢复原配置并重新检查 Snell。
 4. 服务端切换成功后，将所有客户端改成相同模式，保持 ShadowTLS 关闭。用真实客户端验证代理请求，双栈节点分别验证 IPv4 和 IPv6。客户端配置错误不会触发服务端回滚。
 
-启用 ShadowTLS 时不提供直连切换选项。旧版 `unsafe-raw` 节点的 [11] 用于下方的加密迁移。
+启用 ShadowTLS 时不提供直连切换选项。旧版 `unsafe-raw` 节点的 [7] 用于下方的加密迁移。
 
 #### 已使用 unsafe-raw 的节点
 
 旧版 `unsafe-raw` 关闭了 Snell 加密，ShadowTLS 的流量伪装不能替代数据加密。`sudo pd --update` 只更新管理脚本。重复安装、升级服务端或修改 ShadowTLS 参数也不会自动迁移旧模式。
 
 1. 用 `sudo pd --status` 查看模式。若显示 `unsafe-raw` 且已启用 ShadowTLS，请准备好独立于该节点的管理连接，并安排可中断的维护时间。
-2. 运行 `sudo pd`，进入“协议管理 → Snell → [11] 启用 Snell 加密”。输入 `yes` 后会重启 Snell 与 ShadowTLS。启动或监听检查失败时，脚本会尝试自动回滚。请先确认回滚结果，再决定是否调整客户端。
+2. 运行 `sudo pd`，进入“管理协议 → Snell → [7] 启用 Snell 加密”。输入 `yes` 后会重启 Snell 与 ShadowTLS。启动或监听检查失败时，脚本会尝试自动回滚。请先确认回滚结果，再决定是否调整客户端。
 3. 服务端切换成功后，将所有客户端的 Snell v6 模式改为 `unshaped`，保留原 ShadowTLS 设置。用真实客户端发起代理请求，双栈节点分别验证 IPv4 和 IPv6。脚本的监听检查无法发现客户端配置错误，客户端连接失败不会触发自动回滚。
 
 ### Hysteria2 端口跳跃
@@ -232,7 +229,7 @@ sudo env PD_VLESS_DEST=addons.mozilla.org:443 \
 ```
 
 - 安装或修改目标、SNI 前，从服务器检查目标是否能以首个 SNI 完成 TLS 1.3 握手、通过证书链和主机名验证、协商 HTTP/2。失败会停止操作。多个 SNI 用英文逗号分隔，所有列出的域名组成服务端允许列表，仅第一项用于预检、二维码和客户端链接。
-- 在 `sudo pd` → **协议管理 → VLESS Reality → [8]** 修改目标、SNI 列表或客户端指纹，输入 `yes` 确认。端口、监听地址和认证信息保留。目标或 SNI 变化时会替换允许列表，只重启正在运行的 Xray，重启或监听检查失败时自动尝试回滚。已停止的服务保持停止。只改指纹不会重启。服务运行后用 `sudo pd --config vless` 重新导入客户端。
+- 在 `sudo pd` → **管理协议 → VLESS Reality → [2]** 修改目标、SNI 列表或客户端指纹，输入 `yes` 确认。端口、监听地址和认证信息保留。目标或 SNI 变化时会替换允许列表，只重启正在运行的 Xray，重启或监听检查失败时自动尝试回滚。已停止的服务保持停止。只改指纹不会重启。服务运行后用 `sudo pd --config vless` 重新导入客户端。
 - 新安装会自动安装缺少的 `jq`。旧节点执行 `sudo pd --update` 后无需重装，原配置未单独记录 SNI 时继续按原目标主机名导出。旧节点修改前如缺少 `jq`，请先执行 `sudo apt-get install jq`。修改仅支持 PD 生成的单入站配置。
 - 安装、变更目标和升级使用 `xray run -test` 检查配置。升级先用候选程序检查现有配置，通过后才会停服。`sudo pd --doctor` 同时检查目标站和配置一致性，缺少 `jq` 时提示跳过一致性检查。目标不可达时给出警告。预检通过仍须使用真实客户端分别验证启用的地址族，见[真实客户端验收](#真实客户端验收)。
 
@@ -316,20 +313,9 @@ Doctor 会检查：
 - 服务、端口、TCP / UDP 与 IPv4 / IPv6 监听；
 - ShadowTLS 双层、Hysteria2 hop 和防火墙；
 - VLESS 的 Xray 原生配置、客户端记录及目标站 TLS 握手；
-- 公网地址与 BBR 状态。
+- 公网地址及已配置的端口转发运行状态。
 
 存在确认故障时返回非零；无法安全判断的项目显示为 `warn`。Doctor 会明确标注真实客户端验收尚未执行；退出码为零或 JSON 的 `ok=true` 只说明没有发现确认故障，不代表代理请求可用。
-
-## BBR 与 BBRv3
-
-```bash
-sudo pd --bbr
-sudo pd --bbrv3
-```
-
-- BBR 配置写入 `/etc/sysctl.d/99-pdproxy.conf`，不会改写 `/etc/sysctl.conf`。
-- BBRv3 使用 XanMod 内核，安装成功后通常需要重启。
-- OpenVZ / LXC 等受限容器可能不支持更换内核。
 
 <details>
 <summary><strong>常用环境变量</strong></summary>
@@ -356,8 +342,6 @@ sudo pd --bbrv3
 | `PD_PUBLIC_IPV4` / `PD_PUBLIC_IPV6` | 手动指定对应地址族的公网 IP，仍需检查监听 |
 | `PD_STRICT_CHECKSUM=1` | 缺少所需摘要时拒绝继续 |
 | `PD_SCRIPT_SHA256=...` | 固定管理脚本 SHA-256 |
-| `PD_BBR_BANDWIDTH=2000` | 指定带宽 Mbps |
-| `PD_BBR_REGION=asia/overseas` | BBR 地区策略 |
 
 更多选项请运行 `pd --help`。
 
@@ -370,7 +354,7 @@ sudo pd --bbrv3
 - 下载限制为 HTTPS，可启用 SHA-256 严格校验。
 - ShadowTLS 上游仍需通过 argv 传递密码；脚本通过 unit 权限和 systemd 沙箱降低暴露范围，但 root 仍可能读取。
 - `pd --remove-all` 只删除能够确认所有权的资源。若状态中仍有当前版本不管理的已安装协议，命令会在清理前退出。其他协议可通过 `pd --uninstall <协议>` 单独卸载。
-- XanMod 内核不会自动删除，避免误删当前启动内核。
+- 旧版系统调优由管理员自行维护。完全卸载会移除旧状态记录，保留已有的系统参数、持久化服务、MSS 规则、测速工具、内核、软件源及 Swap。
 
 </details>
 

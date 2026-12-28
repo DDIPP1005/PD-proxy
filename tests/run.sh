@@ -345,71 +345,6 @@ test_shadowtls_version_detection() {
     if shadowtls_get_version >/dev/null 2>&1; then return 1; fi
 }
 
-test_speedtest_target_ownership_and_atomic_rollback() {
-    local root="$TEST_ROOT/speedtest" target="$TEST_ROOT/speedtest/bin/speedtest" rc old_digest
-    mkdir -p "$root/bin" "$root/state"
-    SPEEDTEST_BIN="$target"
-    BASE_DIR="$root/state"
-    STATE_FILE="$BASE_DIR/state"
-    PATH=/usr/bin:/bin
-
-    download_https() { : > "$2"; }
-    tar() {
-        if [ "${1:-}" = -tzf ]; then
-            echo speedtest
-            return 0
-        fi
-        local dest="" previous="" arg
-        for arg in "$@"; do
-            if [ "$previous" = -C ]; then dest="$arg"; fi
-            previous="$arg"
-        done
-        [ -n "$dest" ] || return 1
-        printf '#!/bin/sh\necho new-speedtest\n' > "$dest/speedtest"
-    }
-
-    printf foreign > "$target"
-    chmod 0644 "$target"
-    set +e
-    install_speedtest_cli >/dev/null 2>&1
-    rc=$?
-    set -e
-    [ "$rc" -ne 0 ]
-    [ "$(cat "$target")" = foreign ]
-
-    rm -f "$target"
-    ln -s "$root/missing" "$target"
-    set +e
-    install_speedtest_cli >/dev/null 2>&1
-    rc=$?
-    set -e
-    [ "$rc" -ne 0 ]
-    [ -L "$target" ]
-
-    rm -f "$target"
-    printf owned-old > "$target"
-    chmod 0644 "$target"
-    old_digest=$(sha256_file "$target")
-    state_set_fields system "speedtest_owned=1" "speedtest_sha256=$old_digest"
-    install_speedtest_cli
-    [ -x "$target" ]
-    grep -q new-speedtest "$target"
-    [ "$(state_get system speedtest_owned)" = 1 ]
-    [ "$(state_get system speedtest_sha256)" = "$(sha256_file "$target")" ]
-
-    printf rollback-old > "$target"
-    chmod 0644 "$target"
-    old_digest=$(sha256_file "$target")
-    state_set_fields system "speedtest_owned=1" "speedtest_sha256=$old_digest"
-    state_set_fields() { return 1; }
-    set +e
-    install_speedtest_cli >/dev/null 2>&1
-    rc=$?
-    set -e
-    [ "$rc" -ne 0 ]
-    [ "$(cat "$target")" = rollback-old ]
-}
-
 test_systemd_dollar_credentials_round_trip() {
     local raw='pre$VAR-${HOME}-$$-post' escaped unit dir="$TEST_ROOT/dollar-systemd"
     mkdir -p "$dir"
@@ -924,7 +859,7 @@ test_update_checks_read_only_and_partial_failure() {
     output=$(check_updates) || rc=$?
     [ "$rc" = 1 ]
     grep -Fq 'v6.0.0  Beta' <<< "$output"
-    grep -Fq 'shadowtls  未安装' <<< "$output"
+    if grep -Fq '未安装' <<< "$output"; then return 1; fi
     grep -Fq 'hy2  v1.9.0  版本查询失败' <<< "$output"
     grep -Fq 'VLESS Reality (Xray)  v1.9.0 → v1.10.0' <<< "$output"
     snell_manual_html() { echo '### v6.0.0'; }
@@ -946,14 +881,14 @@ test_update_menu_confirmation() {
     manager_latest_version() { echo checked >> "$UPGRADE_ROOT/checks"; echo 4.10.0; }
     run_write_locked() { echo "$* manager=${PD_EXPECTED_MANAGER_VERSION:-}" >> "$UPGRADE_LOG"; }
     menu_pause() { :; }
-    ( menu_update_center ) > "$UPGRADE_ROOT/preview" < <(printf '2 3\n3\nn N\n\n4\nB\nH\n7\nQ\n')
+    ( menu_update_center ) > "$UPGRADE_ROOT/preview" < <(printf '2 3\n2\nn N\n\n3\nB\nH\n7\nQ\n')
     grep -Fq '当前 v6.0.0b1 → 目标 v6.0.0rc2' "$UPGRADE_ROOT/preview"
     grep -Fq '只切换 ShadowTLS' "$UPGRADE_ROOT/preview"
     [ ! -s "$UPGRADE_LOG" ]
     [ "$(cat "$UPGRADE_ROOT/checks")" = checked ]
-    ( menu_update_center ) >/dev/null < <(printf '4\ny\nQ\n')
+    ( menu_update_center ) >/dev/null < <(printf '3\ny\nQ\n')
     grep -Fq 'upgrade_protocol shadowtls v1.9.0|v1.10.0|正式版|shadowtls' "$UPGRADE_LOG"
-    ( menu_update_center ) >/dev/null < <(printf '2\ny\n')
+    ( menu_update_center ) >/dev/null < <(printf '1\ny\n')
     grep -Fxq 'self_install manager=4.10.0' "$UPGRADE_LOG"
     [ "$(wc -l < "$UPGRADE_LOG")" -eq 2 ]
 }
@@ -990,8 +925,13 @@ MOCK
     cp "$ROOT/install.sh" "$PD_BASE_DIR/install.sh"
     [ "$("$script" --version)" = "PD-proxy v$VERSION" ]
     output=$("$script" --help)
-    if grep -Eiq 'anytls|sing-box|certbot' <<< "$output"; then return 1; fi
+    if grep -Eiq 'anytls|sing-box|certbot|bbr|xanmod|speedtest' <<< "$output"; then return 1; fi
     local action
+    for action in --bbr --bbrv3; do
+        rc=0
+        "$script" "$action" >/dev/null 2>&1 || rc=$?
+        [ "$rc" = 2 ]
+    done
     for action in --install --uninstall --upgrade --config --restart --stop --start --log; do
         if "$script" "$action" anytls > /dev/null 2>&1; then return 1; fi
     done
@@ -1000,12 +940,12 @@ MOCK
     grep -Fq -- '--forward-refresh' <<< "$output"
     grep -Fq 'shadowtls' <<< "$output"
     grep -Fq 'unshaped（保留加密）' <<< "$output"
-    grep -Fq '[11] 迁移' <<< "$output"
-    grep -Fq '[11] 切换 default / unshaped' <<< "$output"
+    grep -Fq '[7] 迁移' <<< "$output"
+    grep -Fq '[2] 切换 default / unshaped' <<< "$output"
     [ "$("$script" --status)" = local-status ]
     output=$("$script" --check-update)
     grep -Fq 'sudo pd --update' <<< "$output"
-    [ "$(grep -c '未安装' <<< "$output")" = 4 ]
+    if grep -Fq '未安装' <<< "$output"; then return 1; fi
     rc=0
     "$script" --check-update extra >/dev/null 2>&1 || rc=$?
     [ "$rc" = 2 ]
@@ -1261,7 +1201,7 @@ test_snell_new_install_modes() {
     done
 }
 
-test_snell_enable_and_repair_modes() {
+test_snell_enable_preserves_mode() {
     setup_snell_mode_fixture enable
     snell_allocate_backend_port() { echo 53000; }
     local original
@@ -1273,11 +1213,6 @@ test_snell_enable_and_repair_modes() {
         [ "$(state_get snell snell_mode_before_shadowtls)" = "$original" ]
         [ "$(conf_value psk "$SNELL_CONF")" = fixture ]
         [ "$(conf_value listen "$SNELL_CONF")" = 127.0.0.1:53000 ]
-    done
-    for original in unshaped unsafe-raw default; do
-        snell_configure 53000 fixture 127.0.0.1 "$original"
-        repair_snell_ipv6 >/dev/null
-        [ "$(snell_current_mode)" = "$original" ]
     done
 }
 
@@ -1351,20 +1286,24 @@ test_snell_migration_guards() {
 
 test_snell_migration_menu() {
     setup_snell_mode_fixture menu
+    systemctl() { echo active; }
     run_write_locked() { echo "$1" >> "$UPGRADE_LOG"; }
     menu_pause() { :; }
     doctor_add() { echo "$1 $2"; }
     local output
     output=$(doctor_protocol_extra snell)
     grep -Fxq 'snell.mode warn' <<< "$output"
-    ( menu_snell_manage ) <<< $'11\n\nQ' > "$UPGRADE_ROOT/result"
+    ( menu_snell_manage ) <<< $'7\n\nQ' > "$UPGRADE_ROOT/result"
     grep -q '已取消' "$UPGRADE_ROOT/result"
     [ ! -s "$UPGRADE_LOG" ]
-    ( menu_snell_manage ) <<< $'11\nyes\nQ' >/dev/null
+    ( menu_snell_manage ) <<< $'7\nyes\nQ' >/dev/null
     [ "$(cat "$UPGRADE_LOG")" = snell_migrate_shadowtls_mode ]
     snell_configure 53000 fixture 127.0.0.1 unshaped
     ( menu_snell_manage ) <<< Q > "$UPGRADE_ROOT/result"
-    if grep -Fq '[11]' "$UPGRADE_ROOT/result"; then return 1; fi
+    grep -Fq '修改 ShadowTLS' "$UPGRADE_ROOT/result"
+    grep -Fq '关闭 ShadowTLS' "$UPGRADE_ROOT/result"
+    if grep -Eq '启用 ShadowTLS|直连模式管理' "$UPGRADE_ROOT/result"; then return 1; fi
+    if grep -Fq '启用 Snell 加密' "$UPGRADE_ROOT/result"; then return 1; fi
 }
 
 setup_snell_direct_fixture() {
@@ -1463,19 +1402,22 @@ test_snell_direct_stopped_and_failed_restore() {
 
 test_snell_direct_menu() {
     setup_snell_direct_fixture menu
+    systemctl() { echo active; }
     menu_pause() { :; }
     run_write_locked() { echo "$*" >> "$UPGRADE_LOG"; }
-    ( menu_snell_manage ) <<< $'11\nB\n11\n1\n11\n2\n\nQ' > "$UPGRADE_ROOT/result"
-    grep -Fq '[11] Snell v6 直连模式管理' "$UPGRADE_ROOT/result"
+    ( menu_snell_manage ) <<< $'2\nB\n2\n1\n2\n2\n\nQ' > "$UPGRADE_ROOT/result"
+    grep -Fq '启用 ShadowTLS' "$UPGRADE_ROOT/result"
+    if grep -Eq '修改 ShadowTLS|关闭 ShadowTLS' "$UPGRADE_ROOT/result"; then return 1; fi
+    grep -Fq '[2] Snell v6 直连模式管理' "$UPGRADE_ROOT/result"
     grep -Fq '无需重启' "$UPGRADE_ROOT/result"
     grep -Fq '已取消' "$UPGRADE_ROOT/result"
     if menu_snell_direct_mode default <<< 2 >/dev/null; then return 1; fi
     [ ! -s "$UPGRADE_LOG" ]
-    ( menu_snell_manage ) <<< $'11\n2\nyes\nQ' >/dev/null
+    ( menu_snell_manage ) <<< $'2\n2\nyes\nQ' >/dev/null
     [ "$(cat "$UPGRADE_LOG")" = 'snell_switch_direct_mode default unshaped' ]
     state_set snell snell_major 5
     ( menu_snell_manage ) <<< Q > "$UPGRADE_ROOT/result"
-    if grep -Fq '[11]' "$UPGRADE_ROOT/result"; then return 1; fi
+    if grep -Fq '直连模式管理' "$UPGRADE_ROOT/result"; then return 1; fi
 }
 
 test_repeat_install_preserves_mode() {
@@ -1766,9 +1708,11 @@ test_dual_stack_output_is_not_duplicated() {
         case "$2" in
             port) echo 443 ;; listen_ipv4|listen_ipv6) echo 1 ;; *) echo 0 ;; esac
     }
-    output_header() { :; }; output_footer() { :; }; gen_qr() { echo "$1"; }
+    # 真实二维码是图形，模拟时不能再输出一行可导入的原始链接。
+    output_header() { :; }; output_footer() { :; }; gen_qr() { echo "QR: $1"; }
     PUBLIC_HOST=""; IP=203.0.113.10; IP6=2001:db8::10
     output=$(hy2_output 443 fixture)
+    [ "$(grep -c '^QR: hysteria2://' <<< "$output")" -eq 1 ]
     [ "$(grep -c '^Proxy = hysteria2, 203\.0\.113\.10, 443' <<< "$output")" -eq 1 ]
     [ "$(grep -c '^Proxy-IPv6 = hysteria2, 2001:db8::10, 443' <<< "$output")" -eq 1 ]
     [ "$(grep -c '^hysteria2://fixture@203\.0\.113\.10:443' <<< "$output")" -eq 1 ]
@@ -2048,7 +1992,6 @@ test_doctor_confirmed_family_drift_fails_json() {
 
     id() { [ "${1:-}" = -u ] && echo 0 || return 1; }
     uname() { [ "${1:-}" = -m ] && echo x86_64 || command uname "$@"; }
-    sysctl() { [ "${1:-}" = -n ] && echo bbr || return 1; }
     systemctl() {
         case "${1:-}" in
             is-active) return 0 ;;
@@ -2441,39 +2384,6 @@ test_sensitive_units_are_mode_600_and_sandboxed() {
     grep -q '^RestrictAddressFamilies=AF_INET AF_INET6$' "$SYSTEMD_DIR/xray.service"
 }
 
-test_bbr_unsupported_is_nonzero() {
-    sysctl() { [ "${1:-}" = -n ] && echo cubic || return 0; }
-    uname() { [ "${1:-}" = -r ] && echo 4.8.0 || command uname "$@"; }
-    if enable_bbr >/dev/null 2>&1; then return 1; fi
-}
-
-test_mss_rule_has_ownership_marker() {
-    local log="$TEST_ROOT/mss-log" state="$TEST_ROOT/mss-state"
-    command() {
-        [ "${1:-}" = -v ]
-        [ "${2:-}" = iptables ]
-    }
-    iptables() {
-        printf '%s\n' "$*" >> "$log"
-        [ "${3:-}" != -C ]
-    }
-    state_set() { printf '%s=%s\n' "$2" "$3" > "$state"; }
-    apply_mss_clamp
-    grep -q -- '--comment PD-proxy:mss' "$log"
-    grep -q '^mss_owned=1$' "$state"
-}
-
-test_bbrv3_unsupported_is_nonzero() {
-    detect_virt() { echo lxc; }
-    if enable_bbrv3_kernel >/dev/null 2>&1; then return 1; fi
-}
-
-test_bbrv3_user_cancel_is_zero() {
-    detect_virt() { echo none; }
-    uname() { [ "${1:-}" = -m ] && echo x86_64 || command uname "$@"; }
-    enable_bbrv3_kernel >/dev/null 2>&1 <<< n
-}
-
 test_entry_umask_is_private() {
     [ "$(umask)" = 0077 ] || [ "$(umask)" = 077 ]
 }
@@ -2491,6 +2401,7 @@ test_doctor_json_is_read_only() {
     [ -n "$output" ]
     grep -q '^{' <<< "$output"
     grep -q '"checks"' <<< "$output"
+    if grep -qi bbr <<< "$output"; then return 1; fi
     [ ! -e "$marker" ]
     [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]
 }
@@ -3244,6 +3155,9 @@ test_panel_layouts() {
     grep -Eq 'Snell v6 +运行中 +443 +v6.0.0' <<< "$output"
     grep -Eq 'unsafe-raw 未加密 +/ +ShadowTLS 异常' <<< "$output"
     grep -Eq '\[1\] 安装协议 +\[2\] 管理协议' <<< "$output"
+    grep -Fq '[4] 故障诊断' <<< "$output"
+    grep -Fq '[6] 卸载管理' <<< "$output"
+    grep -Fq '端口转发  0 条规则' <<< "$output"
     grep -Fq '可用内存 1024 MB' <<< "$output"
     grep -Fq '真实客户端验证' <<< "$output"
     if [[ "$output" = *$'\033'* ]]; then return 1; fi
@@ -3402,6 +3316,10 @@ test_remove_all_respects_retired_resources() {
     mkdir -p "$BASE_DIR"
     original=$'forward status=installed\nanytls port=10443 status=installed\nsnell status=installed'
     echo "$original" > "$STATE_FILE"
+    local INSTALLED_BIN="$TEST_ROOT/remove-legacy-bin" SYSTEMD_DIR="$TEST_ROOT/remove-legacy-units"
+    pkey() { echo "$1"; }; pname() { echo "$1"; }; psvc() { echo "$1"; }
+    pdir() { echo "$TEST_ROOT/remove-legacy-dir/$1"; }
+    forward_assert_owned() { :; }
     forward_remove_all() { echo reached >> "$trace"; return 1; }
     if remove_all --yes >/dev/null 2>&1; then return 1; fi
     [ ! -e "$trace" ]
@@ -3417,6 +3335,206 @@ test_retired_domain_does_not_affect_other_nodes() {
     PD_ANYTLS_DOMAIN=old.example PD_ANYTLS_BACKEND=sing-box get_ip
     [ -z "$PUBLIC_HOST" ] && [ "$IP" = 192.0.2.42 ] && [ "$IP6" = 2001:db8::42 ]
 }
+
+test_parallel_updates_retry_failures() {
+    setup_upgrade_fixture retry
+    local output
+    manager_latest_version() {
+        local attempt
+        echo manager >> "$UPGRADE_LOG"
+        for ((attempt=0;attempt<100;attempt++)); do
+            if [ -f "$UPGRADE_ROOT/ready" ]; then echo "$VERSION"; return 0; fi
+            sleep 0.02
+        done
+        return 1
+    }
+    hy2_get_version() {
+        echo hy2 >> "$UPGRADE_LOG"
+        if [ ! -f "$UPGRADE_ROOT/ready" ]; then : > "$UPGRADE_ROOT/ready"; return 1; fi
+        echo v2.10.0
+    }
+    snell_manual_html() { echo snell >> "$UPGRADE_LOG"; echo '### v6.0.0b1'; }
+    state_del vless
+    rm "$SYSTEMD_DIR/shadowtls-snell.service"
+    menu_pause() { :; }
+    run_write_locked() { echo "$1 $2" >> "$UPGRADE_LOG"; }
+    output=$(menu_update_center <<< $'1\nF\n1\ny\nQ')
+    grep -Fq '[F] 重试失败项目' <<< "$output"
+    grep -Fq '[1] hy2' <<< "$output"
+    grep -Fq '当前 v1.9.0 → 目标 v2.10.0' <<< "$output"
+    if grep -Eq '未安装|VLESS|shadowtls' <<< "$output"; then return 1; fi
+    # 确认更新后会重新查询全部组件，首次 F 只重查失败的 HY2。
+    [ "$(grep -c '^manager$' "$UPGRADE_LOG")" = 2 ]
+    [ "$(grep -c '^snell$' "$UPGRADE_LOG")" = 2 ]
+    [ "$(grep -c '^hy2$' "$UPGRADE_LOG")" = 3 ]
+    [ "$(grep -c '^upgrade_protocol hy2$' "$UPGRADE_LOG")" = 1 ]
+}
+
+test_update_refresh_discards_old_offer() {
+    setup_upgrade_fixture refresh
+    manager_latest_version() {
+        if [ -f "$UPGRADE_ROOT/queried" ]; then return 1; fi
+        : > "$UPGRADE_ROOT/queried"; echo 4.10.0
+    }
+    run_write_locked() { echo "$1" >> "$UPGRADE_LOG"; }
+    menu_pause() { :; }
+    local output
+    output=$(menu_update_center <<< $'R\n1\nn\nQ')
+    grep -Fq '查询失败' <<< "$output"
+    grep -Fq '当前 v6.0.0b1 → 目标 v6.0.0rc2' <<< "$output"
+    [ ! -s "$UPGRADE_LOG" ]
+}
+
+test_retired_tuning_update() {
+    setup_manager_update tuning
+    mkdir -p "$BASE_DIR"
+    manager_mock_version 4.2.9
+    cp "$manager_mock_file" "$BASE_DIR/install.sh"
+    manager_mock_version "$VERSION"
+    local legacy='system bbr_sysctl_owned=1 bbr_persist_owned=1 tc_fq_applied=1 mss_owned=1 swap_owned=1 xanmod_repo_owned=1 speedtest_owned=1'
+    printf '%s\n' "$legacy" > "$STATE_FILE"
+    PD_UPDATE=1 self_install >/dev/null
+    [ "$(script_file_version "$INSTALLED_BIN")" = "$VERSION" ]
+    [ "$(cat "$STATE_FILE")" = "$legacy" ]
+    [ ! -e "$BASE_DIR/service-called" ]
+    if grep -Eiq 'bbr|xanmod|speedtest|swapoff|tcp_congestion_control|apply_mss_clamp' "$ROOT/install.sh"; then return 1; fi
+}
+
+setup_removal_fixture() {
+    BASE_DIR="$TEST_ROOT/remove-$1"
+    STATE_FILE="$BASE_DIR/state"
+    SYSTEMD_DIR="$TEST_ROOT/units-$1"
+    INSTALLED_BIN="$TEST_ROOT/remove-bin-$1"
+    trace="$TEST_ROOT/remove-log-$1"
+    mkdir -p "$BASE_DIR" "$SYSTEMD_DIR"
+    printf 'system swap_owned=1 bbr_persist_owned=1\n' > "$STATE_FILE"
+    printf 'VERSION="4.3.0"\n' > "$BASE_DIR/install.sh"
+    ln -s "$BASE_DIR/install.sh" "$INSTALLED_BIN"
+    pkey() { echo "$1"; }; pname() { echo "$1"; }; psvc() { echo "$1"; }
+    pdir() { echo "$SYSTEMD_DIR/$1"; }
+    pbin() { echo "$SYSTEMD_DIR/$1/server"; }
+    forward_assert_owned() { :; }
+    forward_rule_count() { echo 3; }
+    forward_remove_all() { echo forward >> "$trace"; }
+    uninstall_protocol() { echo "$1" >> "$trace"; }
+    systemctl() { echo unexpected >> "$trace"; return 1; }
+}
+
+test_remove_preview_read_only() {
+    setup_removal_fixture preview
+    mkdir "$(pdir vless)"
+    : > "$(pbin vless)"; chmod +x "$(pbin vless)"
+    echo 'Description=PD-proxy: fixture' > "$SYSTEMD_DIR/vless.service"
+    echo 'vless status=installed' >> "$STATE_FILE"
+    local output rc=0
+    PD_YES=1 remove_all --menu > "$TEST_ROOT/preview" <<< n || rc=$?
+    [ "$rc" = 3 ]
+    output=$(cat "$TEST_ROOT/preview")
+    grep -Fq '端口转发规则 3 条' <<< "$output"
+    grep -Fq 'vless 服务' <<< "$output"
+    grep -Fq '旧版系统调优记录' <<< "$output"
+    grep -Fq 'pd 入口' <<< "$output"
+    [ ! -e "$(pdir vless)/.pd-proxy-owned" ]
+    [ ! -e "$trace" ] && [ -f "$STATE_FILE" ] && [ -L "$INSTALLED_BIN" ]
+}
+
+test_remove_preflight_conflicts() {
+    setup_removal_fixture conflict
+    : > "$BASE_DIR/unknown"
+    if remove_all --yes >/dev/null 2>&1; then return 1; fi
+    [ ! -e "$trace" ]
+    rm "$BASE_DIR/unknown"
+    echo 'vless status=installed' >> "$STATE_FILE"
+    echo 'Description=foreign' > "$SYSTEMD_DIR/vless.service"
+    if remove_all --yes >/dev/null 2>&1; then return 1; fi
+    [ ! -e "$trace" ]
+    echo 'Description=PD-proxy: fixture' > "$SYSTEMD_DIR/vless.service"
+    mkdir "$(pdir vless)"
+    echo 'foreign' > "$(pdir vless)/.pd-proxy-owned"
+    if remove_all --yes >/dev/null 2>&1; then return 1; fi
+    [ ! -e "$trace" ]
+    echo 'PD-proxy owned resource' > "$(pdir vless)/.pd-proxy-owned"
+    forward_assert_owned() { return 1; }
+    if remove_all --yes >/dev/null 2>&1; then return 1; fi
+    [ ! -e "$trace" ] && [ -f "$STATE_FILE" ] && [ -L "$INSTALLED_BIN" ]
+}
+
+test_orphan_shadowtls_blocks_removal() {
+    setup_removal_fixture orphan
+    local shadow_dir
+    shadow_dir=$(pdir shadowtls)
+    mkdir "$shadow_dir"
+    if remove_all --yes > "$TEST_ROOT/orphan-preview" 2>&1; then return 1; fi
+    grep -Fq '状态外的 ShadowTLS' "$TEST_ROOT/orphan-preview"
+    [ -d "$shadow_dir" ] && [ ! -e "$trace" ] && [ -f "$STATE_FILE" ]
+    echo 'snell status=installed' >> "$STATE_FILE"
+    echo 'Description=PD-proxy: fixture' > "$SYSTEMD_DIR/shadowtls-snell.service"
+    echo foreign > "$shadow_dir/.pd-proxy-owned"
+    if remove_all --yes > "$TEST_ROOT/orphan-preview" 2>&1; then return 1; fi
+    grep -Fq 'ShadowTLS 所有权标记不匹配' "$TEST_ROOT/orphan-preview"
+    [ ! -e "$trace" ] && [ -f "$STATE_FILE" ]
+}
+
+test_removal_scopes() {
+    setup_removal_fixture scope
+    run_write_locked() { [ "$1" = uninstall_protocol ] || return 1; "$@"; }
+    echo 'vless status=installed' >> "$STATE_FILE"
+    remove_selected forward </dev/null >/dev/null
+    remove_selected vless <<< n >/dev/null
+    [ ! -e "$trace" ]
+    remove_selected vless <<< yes >/dev/null
+    [ "$(cat "$trace")" = vless ]
+    remove_selected forward <<< yes >/dev/null
+    [ "$(cat "$trace")" = $'vless\nforward' ]
+    [ -L "$INSTALLED_BIN" ] && [ -e "$STATE_FILE" ]
+    remove_all --yes >/dev/null
+    [ "$(cat "$trace")" = $'vless\nforward\nforward\nvless' ]
+    [ ! -L "$INSTALLED_BIN" ] && [ ! -e "$BASE_DIR" ]
+}
+
+test_remove_all_stops_on_worker_failure() {
+    setup_removal_fixture worker
+    local _PD_IN_WRITE_WORKER=1
+    printf 'hy2 status=installed hop=0\nvless status=installed\n' >> "$STATE_FILE"
+    uninstall_protocol() {
+        echo "$1" >> "$SYSTEMD_DIR/attempts"
+        false
+        : > "$SYSTEMD_DIR/skipped-error"
+    }
+    if remove_all --yes >/dev/null 2>&1; then return 1; fi
+    [ "$(cat "$SYSTEMD_DIR/attempts")" = hy2 ]
+    [ ! -e "$SYSTEMD_DIR/skipped-error" ]
+    [ -f "$STATE_FILE" ] && [ -L "$INSTALLED_BIN" ]
+}
+
+test_simplified_menu_routes() {
+    setup_upgrade_fixture routes
+    menu_pause() { :; }
+    show_status() { ui_measure; }
+    doctor_run() { echo doctor >> "$UPGRADE_LOG"; }
+    run_write_locked() { echo "$1 $2" >> "$UPGRADE_LOG"; }
+    systemctl() { echo active; }
+    ( menu_main ) <<< $'4\n6\n1\n2\n2\nB\nQ' >/dev/null
+    [ "$(cat "$UPGRADE_LOG")" = $'doctor\nremove_selected hy2\nremove_selected forward' ]
+    local output
+    output=$(menu_protocol_manage_generic hy2 <<< $'2\n4\n1\nQ')
+    if grep -Fq '修改目标' <<< "$output"; then return 1; fi
+    grep -Fq '无效选择' <<< "$output"
+    grep -Fxq 'restart_service hy2' "$UPGRADE_LOG"
+    menu_vless_edit() { echo edit >> "$UPGRADE_LOG"; }
+    ( menu_protocol_manage_generic vless ) <<< $'2\nQ' >/dev/null
+    grep -Fxq edit "$UPGRADE_LOG"
+}
+
+run_test "parallel checks retry failed components and offer only available upgrades" test_parallel_updates_retry_failures
+run_test "refresh discards a previously available update after a failed query" test_update_refresh_discards_old_offer
+run_test "manager upgrade preserves retired system tuning and drops tuning commands" test_retired_tuning_update
+run_test "removal preview is read-only even when legacy ownership could be migrated" test_remove_preview_read_only
+run_test "removal preflight rejects conflicts before clearing forwarding" test_remove_preflight_conflicts
+run_test "unregistered or foreign ShadowTLS directories block removal before forwarding" test_orphan_shadowtls_blocks_removal
+run_test "protocol, forwarding and complete removal obey their own scopes" test_removal_scopes
+run_test "complete uninstall stops after an intermediate worker error and retains management" test_remove_all_stops_on_worker_failure
+run_test "simplified menus isolate diagnosis, service management and uninstall actions" test_simplified_menu_routes
 
 run_test "only supported protocols are offered by the menus and update center" test_protocol_menu_scope
 run_test "manager update preserves retired service state and port ownership" test_previous_install_preserved_on_update
@@ -3434,7 +3552,7 @@ run_test "failed configuration output preserves the previous export" test_export
 run_test "returning from forwarding keeps the main menu available" test_forward_return_keeps_main_menu_alive
 run_test "ShadowTLS custom SNI input and retained v2 defaults work" test_shadowtls_custom_sni_and_preserved_defaults
 run_test "Snell installs encrypted v6 modes and leaves v4/v5 unchanged" test_snell_new_install_modes
-run_test "ShadowTLS enable saves the direct mode and IPv6 repair preserves the live mode" test_snell_enable_and_repair_modes
+run_test "ShadowTLS enable saves the direct mode" test_snell_enable_preserves_mode
 run_test "disabling ShadowTLS after migration restores the original encrypted direct mode" test_snell_restore_direct_mode
 run_test "legacy migration preserves Snell settings and updates both Surge addresses" test_snell_legacy_migration
 run_test "legacy migration rolls back when IPv6 verification fails" test_snell_migration_rollback
@@ -3480,7 +3598,6 @@ run_test "Hysteria2 update center follows redirects on the official release API"
 run_test "Hysteria2 rejects invalid app tags and failed transfers with partial data" test_hy2_bad_release_responses
 run_test "Hysteria2 downloads and checksum lookups use the same repository for both architectures" test_hy2_release_assets
 run_test "ShadowTLS versions are read from the existing binary and release tag" test_shadowtls_version_detection
-run_test "speedtest install protects ownership and rolls back atomically" test_speedtest_target_ownership_and_atomic_rollback
 run_test "systemd dollar credentials round-trip literally" test_systemd_dollar_credentials_round_trip
 run_test "multiline installed ports are matched exactly and rechecked" test_multiline_port_matching_and_recheck
 run_test "verify_port enforces the requested transport" test_transport_specific_verification
@@ -3548,10 +3665,6 @@ run_test "manager checks verify content and leave no persistent files" test_mana
 run_test "manager rejects incomplete, invalid, downgraded and changed downloads" test_manager_update_rejects_invalid_files
 run_test "manager updates only to a newer version and never touches services" test_manager_update_rechecks_installed_version
 run_test "argv credential units are private and sandboxed" test_sensitive_units_are_mode_600_and_sandboxed
-run_test "unsupported BBR returns nonzero" test_bbr_unsupported_is_nonzero
-run_test "MSS rules carry an explicit ownership marker" test_mss_rule_has_ownership_marker
-run_test "unsupported BBRv3 returns nonzero" test_bbrv3_unsupported_is_nonzero
-run_test "BBRv3 user cancellation returns zero" test_bbrv3_user_cancel_is_zero
 run_test "script entry applies umask 077" test_entry_umask_is_private
 run_test "doctor JSON remains read-only" test_doctor_json_is_read_only
 run_test "Xray dual-stack requires per-socket evidence on the same PID and port" test_xray_socket_evidence
