@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-# PD-proxy — 多协议代理一键部署脚本 v4.2.4
+# PD-proxy — 多协议代理一键部署脚本 v4.2.5
 # 协议: Snell v4/v5/v6（ShadowTLS 可选）| Hysteria2 | VLESS Reality | AnyTLS
 # 仓库: https://github.com/DDIPP1005/PD-proxy
 # ============================================================
@@ -13,7 +13,7 @@ umask 077
 # bash 4.0+ 必需（关联数组）
 [ "${BASH_VERSINFO[0]:-0}" -ge 4 ] || { echo "需要 Bash 4.0+（Debian/Ubuntu 默认满足；macOS /bin/bash 3.2 不支持），当前: ${BASH_VERSION:-unknown}" >&2; exit 1; }
 
-VERSION="4.2.4"
+VERSION="4.2.5"
 DEFAULT_SCRIPT_URL="https://raw.githubusercontent.com/DDIPP1005/PD-proxy/main/install.sh"
 SCRIPT_URL="${PD_SCRIPT_URL:-$DEFAULT_SCRIPT_URL}"
 _PD_SCRIPT_SOURCE="${BASH_SOURCE[0]}"
@@ -52,6 +52,7 @@ PD-proxy v${VERSION} — 多协议代理一键部署
   pd --self-test          只读静态自检（上线前建议运行）
   交互菜单 → 端口转发     IPv4 单端口 TCP / UDP / TCP+UDP
   交互菜单 → 更新中心     查看版本、确认升级、查看更新历史
+  终端自动适配宽度，NO_COLOR=1 可关闭颜色
 
 协议: snell (Snell v4/v5/v6；ShadowTLS 可选且可后续启用/关闭) | hy2 | vless | anytls
 升级组件: snell | shadowtls | hy2 | vless | anytls
@@ -100,9 +101,11 @@ RED='\033[0;31m'; GREEN='\033[1;32m'; YELLOW='\033[0;33m'
 CYAN='\033[1;36m'; MAGENTA='\033[1;35m'; BLUE='\033[1;34m'
 BOLD='\033[1m'; DIM='\033[2m'; RESET='\033[0m'
 
-# 管道或重定向时自动去色
-if [ ! -t 1 ]; then
+# 管道、纯文本终端和显式禁用颜色时不输出控制序列。
+UI_BADGE='\033[1;7;36m'
+if [ ! -t 1 ] || [ -n "${NO_COLOR:-}" ] || [ "${TERM:-}" = dumb ]; then
     RED=''; GREEN=''; YELLOW=''; CYAN=''; MAGENTA=''; BLUE=''; BOLD=''; DIM=''; RESET=''
+    UI_BADGE=''
 fi
 
 BASE_DIR="${PD_BASE_DIR:-/opt/pd}"
@@ -1230,6 +1233,79 @@ set_protocol_port() {
     printf -v "$port_var" '%s' "$port"
 }
 
+# 菜单只用终端已有能力。每次进入页面重新测量，读取失败时采用窄屏布局。
+UI_WIDE=0
+UI_COLS=40
+ui_measure() {
+    local cols="${COLUMNS:-}" size
+    if [ -t 0 ] && size=$(stty size 2>/dev/null); then
+        cols=${size##* }
+    fi
+    UI_WIDE=0
+    UI_COLS=40
+    if [[ "$cols" =~ ^[1-9][0-9]{1,3}$ ]]; then UI_COLS=$cols; fi
+    if [ "$UI_COLS" -ge 64 ]; then UI_WIDE=1; fi
+}
+
+ui_section() {
+    local rule='────────'
+    if [ "$UI_WIDE" = 1 ]; then
+        rule='────────────────────'
+    elif [ "$(ui_cells "$1")" -gt "$((UI_COLS - 12))" ]; then
+        printf '\n  %b%s%b\n' "$CYAN" "$1" "$RESET"
+        return 0
+    fi
+    printf '\n  %b%s%b  %b%s%b\n' "$CYAN" "$1" "$RESET" "$DIM" "$rule" "$RESET"
+}
+
+ui_page() {
+    ui_measure
+    ui_section "$1"
+    printf '\n'
+}
+
+ui_item() {
+    printf '  %b[%s]%b %s' "${3:-$CYAN}" "$1" "$RESET" "$2"
+}
+
+ui_option() {
+    ui_item "$1" "$2" "${3:-$CYAN}"
+    if [ -n "${4:-}" ]; then printf '  %b%s%b' "$DIM" "$4" "$RESET"; fi
+    printf '\n'
+}
+
+# 仅用于固定的 ASCII / 中文菜单标签。UTF-8 汉字占 3 字节、2 列。
+ui_cells() {
+    local LC_ALL=C label="$1" ascii
+    ascii=${label//[! -~]/}
+    printf '%s' "$(( (${#label} * 2 + ${#ascii}) / 3 ))"
+}
+
+ui_pad() {
+    local cells
+    cells=$(ui_cells "$1")
+    if [ "$cells" -lt "$2" ]; then printf '%*s' "$(($2 - cells))" ''; else printf ' '; fi
+}
+
+ui_pair() {
+    ui_item "$1" "$2"
+    if [ "$UI_WIDE" = 1 ]; then
+        ui_pad "$2" "$((25 - ${#1}))"
+    else
+        printf '\n'
+    fi
+    ui_option "$3" "$4" "${5:-$CYAN}"
+}
+
+ui_nav() {
+    printf '\n  %b[B] %s    [Q] 退出%b\n' "$DIM" "${1:-返回}" "$RESET"
+}
+
+ui_prompt() {
+    if [ "$UI_WIDE" = 1 ]; then printf '\n'; fi
+    printf '  %b>%b %s ' "$CYAN" "$RESET" "${1:-请选择}"
+}
+
 # UI-only readers. EOF/B returns 2; Q exits without changing resources.
 menu_choice() {
     local out="$1" allowed="$2" fallback="${3:-}" reply
@@ -1305,12 +1381,11 @@ prompt_protocol_port() {
     name=$(pname "$proto")
     port_var=$(port_var_name "$proto")
     while true; do
-        echo ""
-        echo -e "  ${MAGENTA}▸ ${name} — 监听端口${RESET}"
-        echo -e "  [1] ${GREEN}自动分配${RESET}         推荐             "
-        echo -e "  [2] 自定义端口                       "
-        echo -e "  [B] 返回  [Q] 退出"
-        echo -ne "  选择 [1]: "
+        ui_page "$name / 监听端口"
+        ui_option 1 自动分配 "$CYAN" 推荐
+        ui_option 2 自定义端口
+        ui_nav
+        ui_prompt '请选择 [1]'
         menu_choice pc "1 2 B" 1 || return $?
         case "$pc" in
             2)
@@ -4023,9 +4098,8 @@ inspect_update() {
 }
 
 display_update() {
-    local prefix="${1:-}" current="${UPDATE_CURRENT#v}" target="${UPDATE_TARGET#v}"
-    printf '%s%s' "$prefix" "$UPDATE_NAME"
-    if [ -n "$prefix" ] && [ "$UPDATE_STATUS" != absent ]; then printf '\n  '; fi
+    local current="${UPDATE_CURRENT#v}" target="${UPDATE_TARGET#v}"
+    printf '%s' "$UPDATE_NAME"
     [ -z "$current" ] || printf '  v%s' "$current"
     case "$UPDATE_STATUS" in
         absent) printf '  未安装\n' ;;
@@ -4036,20 +4110,60 @@ display_update() {
     esac
 }
 
+ui_update_row() {
+    local index="$1" name="${UPDATE_NAME/（已启用 ShadowTLS）/ + ShadowTLS}" label color detail="" channel="" width
+    [ -z "$UPDATE_CURRENT" ] || detail="v${UPDATE_CURRENT#v}"
+    case "$UPDATE_STATUS" in
+        newer) label=可更新; color=$GREEN; detail+=" → v${UPDATE_TARGET#v}" ;;
+        same) label=无需更新; color=$DIM ;;
+        absent) label=未安装; color=$DIM ;;
+        older) label=拒绝降级; color=$YELLOW; detail+="  目标 v${UPDATE_TARGET#v}" ;;
+        *) label=查询失败; color=$RED ;;
+    esac
+    if [ "$UPDATE_STATUS" = newer ]; then
+        ui_item "$index" "$name"
+    else
+        printf '      %s' "$name"
+    fi
+    ui_pad "$name" 22
+    printf '%b%s%b' "$color" "$label" "$RESET"
+    if [ -n "$detail" ]; then
+        case "$UPDATE_CHANNEL" in ''|管理脚本) ;; *) channel="  $UPDATE_CHANNEL" ;; esac
+        width=$(ui_cells "$detail$channel")
+        if [ "$UI_WIDE" = 1 ] && [ "$((38 + width))" -le "$UI_COLS" ]; then
+            ui_pad "$label" 10
+        else
+            printf '\n      '
+        fi
+        printf '%s' "$detail"
+        if [ -n "$channel" ]; then
+            if [ "$((6 + width))" -gt "$UI_COLS" ]; then printf '\n    '; fi
+            printf '%b%s%b' "$DIM" "$channel" "$RESET"
+        fi
+    fi
+    if [ "$UPDATE_STATUS" = error ]; then
+        local hint="${UPDATE_HINT#版本查询失败，}"
+        if [ "$UI_WIDE" = 0 ] && [[ "$hint" = *，* ]]; then
+            printf '\n      %s\n      %s' "${hint%%，*}" "${hint#*，}"
+        else
+            printf '\n      %s' "$hint"
+        fi
+    fi
+    printf '\n'
+}
+
 check_updates() {
-    local component index=2 prefix="" failed=0 _PD_VERSION_QUERY=1
-    title "更新中心 · 检查版本"
+    local component index=2 failed=0 _PD_VERSION_QUERY=1
+    if [ "${1:-}" = menu ]; then ui_page '更新中心'; else title "更新中心 · 检查版本"; fi
     for component in "${UPDATE_COMPONENTS[@]}"; do
         inspect_update "$component" 2>/dev/null || failed=1
         if [ "${1:-}" = menu ]; then
-            prefix="    "
-            if [ "$UPDATE_STATUS" = newer ]; then prefix="[$index] "; fi
             update_choices[$index]="$component"
             update_offers[$index]=""
             if [ "$UPDATE_STATUS" = newer ]; then
                 update_offers[$index]="$UPDATE_CURRENT|$UPDATE_TARGET|$UPDATE_CHANNEL|$UPDATE_NAME"
             fi
-            update_rows[$index]=$(display_update "$prefix")
+            update_rows[$index]=$(ui_update_row "$index")
             printf '%s\n' "${update_rows[$index]}"
         else
             display_update
@@ -4092,12 +4206,17 @@ show_update_history() {
             [[ "$stamp" =~ ^[0-9-]+T[0-9:]+Z$ ]] && [ -z "$extra" ] || continue
             case "$component" in manager|snell|shadowtls|hy2|vless|anytls) ;; *) continue ;; esac
             valid_update_version "$before" && valid_update_version "$after" || continue
-            printf '%s  %s  v%s → v%s\n' "$stamp" "$(update_component_name "$component")" "$before" "$after"
+            if [ "${2:-}" = panel ]; then
+                printf '  %b%s %s UTC%b\n  %s  v%s → v%s\n' "$DIM" "${stamp%%T*}" "${stamp:11:5}" "$RESET" \
+                    "$(update_component_name "$component")" "$before" "$after"
+            else
+                printf '%s  %s  v%s → v%s\n' "$stamp" "$(update_component_name "$component")" "$before" "$after"
+            fi
             shown=$((shown + 1))
             [ "$shown" -lt "${1:-50}" ] || break
         done < "$file"
     fi
-    if [ "$shown" = 0 ]; then echo '暂无成功更新记录'; fi
+    if [ "$shown" = 0 ]; then echo '  暂无成功更新记录'; fi
 }
 
 upgrade_protocol() {
@@ -4401,43 +4520,123 @@ show_config_only() {
 # 状态 & 配置查看
 # ============================================================
 
-# Compact rows avoid terminal-dependent Chinese/emoji column widths.
 ui_service_state() {
-    local service="$1" state
-    state=$(systemctl is-active "$service" 2>/dev/null || true)
+    local service="$1" state color label cells=6
+    if [ -n "$service" ]; then
+        state=$(systemctl is-active "$service" 2>/dev/null || true)
+    else
+        state=absent
+    fi
     case "$state" in
-        active) printf '%b运行中%b' "$GREEN" "$RESET" ;;
-        inactive) printf '%b已停止%b' "$DIM" "$RESET" ;;
-        failed) printf '%b异常%b' "$RED" "$RESET" ;;
-        activating|deactivating|reloading) printf '%b切换中%b' "$YELLOW" "$RESET" ;;
-        *) printf '%b状态未知%b' "$YELLOW" "$RESET" ;;
+        active) color=$GREEN; label=运行中 ;;
+        inactive) color=$YELLOW; label=已停止 ;;
+        failed) color=$RED; label=异常; cells=4 ;;
+        activating|deactivating|reloading) color=$YELLOW; label=切换中 ;;
+        absent) color=$DIM; label=未安装 ;;
+        *) color=$YELLOW; label=状态未知; cells=8 ;;
     esac
+    printf '%b%s%b' "$color" "$label" "$RESET"
+    if [ "${2:-}" = column ]; then printf '%*s' "$((12 - cells))" ''; fi
+}
+
+ui_panel_header() {
+    local os="${OS_PRETTY:-未知系统}" arch="${ARCH:-}" memory="${MEM_AVAIL:-未知}"
+    printf '\n  %b PD-proxy %b   %b管理脚本 v%s%b\n' "$UI_BADGE" "$RESET" "$BOLD" "$VERSION" "$RESET"
+    os=${os%% (*}
+    printf '  %b%s%s' "$DIM" "$os" "${arch:+  /  $arch}"
+    if [ "$UI_WIDE" = 1 ]; then printf '  /  '; else printf '\n  '; fi
+    printf '可用内存 %s MB%b\n' "$memory" "$RESET"
+    ui_section '服务概览'
+    if [ "$UI_WIDE" = 1 ]; then
+        printf '  %b协议              状态        端口     服务端版本%b\n' "$DIM" "$RESET"
+    fi
+}
+
+ui_panel_row() {
+    local name="$1" svc="$2" port="$3" ver="$4" style="$BOLD"
+    [ -n "$svc" ] || style=$DIM
+    printf '  %b%-18s%b' "$style" "$name" "$RESET"
+    if [ "$UI_WIDE" = 1 ]; then
+        ui_service_state "$svc" column
+        printf '%-9s%s\n' "${port:--}" "${ver:--}"
+    else
+        ui_service_state "$svc"
+        printf '\n'
+        if [ -n "$svc" ]; then
+            printf '    %b端口 %s  /  %s%b\n' "$DIM" "${port:-未知}" "${ver:-未知}" "$RESET"
+        fi
+    fi
+}
+
+ui_snell_detail() {
+    local major="$1" mode='' style="$DIM" raw=0
+    if [ "$major" = 6 ]; then
+        mode=$(snell_current_mode)
+        case "$mode" in
+            unsafe-raw) style="$RED"; mode='unsafe-raw 未加密'; raw=1 ;;
+            '') mode='模式未知' ;;
+        esac
+    fi
+    printf '    '
+    if [ -n "$mode" ]; then
+        printf '%b%s%b' "$style" "$mode" "$RESET"
+        if [ "$raw" = 1 ] && [ "$UI_WIDE" = 0 ]; then
+            printf '\n    '
+        else
+            printf '%b  /  %b' "$DIM" "$RESET"
+        fi
+    fi
+    printf '%bShadowTLS %b' "$DIM" "$RESET"
+    if [ -f "$SYSTEMD_DIR/shadowtls-snell.service" ]; then
+        ui_service_state shadowtls-snell
+    else
+        printf '%b未启用%b' "$DIM" "$RESET"
+    fi
+    printf '\n'
 }
 
 show_status() {
-    local proto key name port ver
-    printf '\nPD-proxy  管理脚本 v%s\n' "$VERSION"
-    echo '--------------------------------'
+    local proto key name port ver major panel=0
+    if [ "${1:-}" = panel ] || [ -t 1 ]; then
+        panel=1
+        ui_measure
+        ui_panel_header
+    else
+        printf '\nPD-proxy  管理脚本 v%s\n' "$VERSION"
+        echo '--------------------------------'
+    fi
     for proto in $ALL_PROTOS; do
         key=$(pkey "$proto"); name=$(pname "$proto")
         if state_installed "$key"; then
             port=$(state_get "$key" port); ver=$(state_get "$key" version)
-            printf '%s  %s\n' "$name" "$(ui_service_state "$(psvc "$proto")")"
-            printf '  端口 %s | 服务端 %s\n' "${port:-未知}" "${ver:-未知}"
+            if [ "$proto" = snell ]; then major=$(snell_installed_major 2>/dev/null || echo '?'); fi
+            if [ "$panel" = 1 ]; then
+                if [ "$proto" = snell ]; then name+=" v$major"; fi
+                ui_panel_row "$name" "$(psvc "$proto")" "$port" "$ver"
+            else
+                printf '%s  %s\n' "$name" "$(ui_service_state "$(psvc "$proto")")"
+                printf '  端口 %s | 服务端 %s\n' "${port:-未知}" "${ver:-未知}"
+            fi
             if [ "$proto" = snell ]; then
-                if [ "$(snell_installed_major)" = 6 ]; then
-                    snell_show_mode
-                fi
+                if [ "$panel" = 1 ]; then ui_snell_detail "$major"; continue; fi
+                if [ "$major" = 6 ]; then snell_show_mode; fi
                 if [ -f "$SYSTEMD_DIR/shadowtls-snell.service" ]; then
                     printf '  ShadowTLS: %s\n' "$(ui_service_state shadowtls-snell)"
                 else
                     echo '  ShadowTLS: 未启用'
                 fi
             fi
+        elif [ "$panel" = 1 ]; then
+            ui_panel_row "$name" '' '' ''
         else
             printf '%s  未安装\n' "$name"
         fi
     done
+    if [ "$panel" = 1 ]; then
+        if [ "$UI_WIDE" = 1 ]; then printf '\n'; fi
+        printf '  %b代理可用性需用真实客户端验证%b\n' "$DIM" "$RESET"
+        return 0
+    fi
     echo '--------------------------------'
     printf '系统: %s\n' "${OS_PRETTY:-未知}"
     printf '可用内存: %s MB\n' "${MEM_AVAIL:-未知}"
@@ -6390,11 +6589,11 @@ menu_prompt_shadowtls_options() {
     else
         current_sni="${PD_OPT_SNELL_TLS_SNI:-www.microsoft.com}"
     fi
-    echo ""
-    echo -e "  ${MAGENTA}ShadowTLS伪装SNI${RESET}"
-    echo "  [1] www.microsoft.com  [2] www.apple.com"
-    echo "  [3] cloudflare.com      [4] 自定义"
-    echo -ne "  选择 [保留/默认 ${current_sni}]: "
+    ui_page 'ShadowTLS / 伪装 SNI'
+    ui_pair 1 www.microsoft.com 2 www.apple.com
+    ui_pair 3 cloudflare.com 4 自定义
+    ui_nav
+    ui_prompt "回车保留 ${current_sni}"
     menu_choice sni_c "1 2 3 4 keep B" "keep" || return $?
     case "$sni_c" in
         1) PD_OPT_SNELL_TLS_SNI="www.microsoft.com" ;;
@@ -6421,13 +6620,12 @@ menu_prompt_shadowtls_options() {
 menu_snell_config() {
     local cc
     while true; do
-        echo ""
-        echo -e "  ${MAGENTA}选择Snell协议版本${RESET}"
-        echo -e "  [1] Snell v4"
-        echo -e "  [2] ${GREEN}Snell v5${RESET}  稳定版               "
-        echo -e "  [3] ${YELLOW}Snell v6${RESET}  允许预发布版           "
-        echo -e "  [B] 返回  [Q] 退出"
-        echo -ne "  选择 [2]: "
+        ui_page 'Snell / 协议版本'
+        ui_option 1 'Snell v4'
+        ui_option 2 'Snell v5' "$CYAN" 稳定版
+        ui_option 3 'Snell v6' "$CYAN" 允许预发布版
+        ui_nav
+        ui_prompt '请选择 [2]'
         menu_choice cc "1 2 3 B" "2" || return $?
         case "$cc" in
             1) PD_OPT_SNELL_MAJOR=4; break ;;
@@ -6437,14 +6635,16 @@ menu_snell_config() {
             *) PD_OPT_SNELL_MAJOR=5; break ;;
         esac
     done
-    echo ""
-    echo -e "  ${MAGENTA}Snell v${PD_OPT_SNELL_MAJOR}是否配置ShadowTLS${RESET}"
-    echo "  [1] 普通Snell"
-    echo "  [2] 配置ShadowTLS（后续可随时关闭）"
+    ui_page "Snell v${PD_OPT_SNELL_MAJOR} / 连接方式"
     if [ "$PD_OPT_SNELL_MAJOR" = 6 ]; then
-        echo "  v6 直连默认使用 default，配合 ShadowTLS 使用 unshaped，两者均加密。"
+        ui_option 1 '直连' "$CYAN" 'default，保留加密'
+        ui_option 2 'ShadowTLS' "$CYAN" 'unshaped，保留加密'
+    else
+        ui_option 1 直连
+        ui_option 2 ShadowTLS "$CYAN" 后续可关闭
     fi
-    echo -ne "  选择 [1]: "
+    ui_nav
+    ui_prompt '请选择 [1]'
     menu_choice cc "1 2 B" "1" || return $?
     case "$cc" in
         2) PD_OPT_SNELL_MODE=shadowtls; menu_prompt_shadowtls_options 0 || return $? ;;
@@ -6458,14 +6658,13 @@ menu_snell_config() {
 menu_hy2_config() {
     local hy2_range
     while true; do
-        echo ""
-        echo -e "  ${MAGENTA}Hysteria2 — 端口模式${RESET}"
-        echo -e "  [1] ${GREEN}单端口${RESET}           标准             "
-        echo -e "  [2] ${MAGENTA}3 端口跳跃${RESET}       轻量混淆         "
-        echo -e "  [3] ${MAGENTA}5 端口跳跃${RESET}       深度混淆 (推荐)  "
-        echo -e "  [4] ${MAGENTA}范围端口跳跃${RESET}     自定义 start-end"
-        echo -e "  [B] 返回  [Q] 退出"
-        echo -ne "  选择: "
+        ui_page 'Hysteria2 / 端口模式'
+        ui_option 1 单端口 "$CYAN" 标准
+        ui_option 2 '3 端口跳跃'
+        ui_option 3 '5 端口跳跃' "$CYAN" 推荐
+        ui_option 4 自定义跳跃范围 "$CYAN" '起始端口-结束端口'
+        ui_nav
+        ui_prompt '请选择 [1]'
         menu_choice cc "1 2 3 4 B" "1" || return $?
         case "$cc" in
             1) PD_OPT_HY2_HOP=0; PD_OPT_HY2_HOP_RANGE=""; prompt_protocol_port hy2 || return $?; break ;;
@@ -6488,14 +6687,13 @@ menu_hy2_config() {
 menu_vless_config() {
     local cc fp_c
     while true; do
-        echo ""
-        echo -e "  ${MAGENTA}VLESS Reality — 伪装目标${RESET}"
-        echo -e "  [1] addons.mozilla.org  Mozilla CDN  "
-        echo -e "  [2] www.microsoft.com   微软 CDN     "
-        echo -e "  [3] swdist.apple.com    Apple 分发   "
-        echo -e "  [4] dl.google.com       Google 下载  "
-        echo -e "  [B] 返回  [Q] 退出"
-        echo -ne "  选择 [1]: "
+        ui_page 'VLESS Reality / 伪装目标'
+        ui_option 1 addons.mozilla.org
+        ui_option 2 www.microsoft.com
+        ui_option 3 swdist.apple.com
+        ui_option 4 dl.google.com
+        ui_nav
+        ui_prompt '请选择 [1]'
         menu_choice cc "1 2 3 4 B" "1" || return $?
         case "$cc" in
             2) PD_OPT_VLESS_DEST="www.microsoft.com:443"; PD_OPT_VLESS_SNI="www.microsoft.com" ;;
@@ -6508,10 +6706,12 @@ menu_vless_config() {
 
         PD_OPT_VLESS_TRANSPORT="tcp"
 
-        echo ""
-        echo -e "  ${MAGENTA}浏览器指纹${RESET}"
-        echo -e "  [1] chrome  [2] firefox  [3] safari  [4] ios  [5] 随机"
-        echo -ne "  选择 [1]: "
+        ui_page 'VLESS Reality / 浏览器指纹'
+        ui_pair 1 Chrome 2 Firefox
+        ui_pair 3 Safari 4 iOS
+        ui_option 5 随机
+        ui_nav
+        ui_prompt '请选择 [1]'
         menu_choice fp_c "1 2 3 4 5 B" "1" || return $?
         case "$fp_c" in
             2) PD_OPT_VLESS_FP="firefox" ;;
@@ -6530,12 +6730,12 @@ menu_vless_config() {
 # ---- AnyTLS 配置子菜单 ----
 menu_anytls_config() {
     local cc domain_input cert_c cert_path key_path legacy_sni_c
-    echo ""
-    echo -e "  ${MAGENTA}AnyTLS 后端${RESET}"
-    echo -e "  [1] ${GREEN}稳定模式${RESET}: sing-box + 域名 + 有效证书（推荐）"
-    echo -e "  [2] 快速模式: anytls-go 参考实现（legacy/测试）"
-    echo -e "  [B] 返回  [Q] 退出"
-    echo -ne "  选择 [1]: "
+    ui_page 'AnyTLS / 服务端'
+    ui_option 1 'sing-box' "$CYAN" '稳定模式（推荐）'
+    printf '      %b需要域名和有效证书%b\n' "$DIM" "$RESET"
+    ui_option 2 'anytls-go' "$CYAN" '快速模式，仅测试'
+    ui_nav
+    ui_prompt '请选择 [1]'
     menu_choice cc "1 2 B" "1" || return $?
     case "$cc" in
         2) PD_OPT_ANYTLS_BACKEND="anytls-go" ;;
@@ -6545,9 +6745,8 @@ menu_anytls_config() {
     esac
 
     if [ "$PD_OPT_ANYTLS_BACKEND" = "sing-box" ]; then
-        echo ""
-        echo -e "  ${MAGENTA}AnyTLS 稳定模式域名${RESET}"
-        echo -e "  ${DIM}  建议一台 VPS 一个子域名，Cloudflare 用 DNS only。${RESET}"
+        ui_page 'AnyTLS / 域名'
+        printf '  %b每台 VPS 建议使用独立子域名\n  Cloudflare 请选择 DNS only%b\n' "$DIM" "$RESET"
         menu_field domain_input "域名" "${PUBLIC_HOST:-}" validate_hostname "AnyTLS 域名" || return $?
         PD_OPT_ANYTLS_DOMAIN="$domain_input"
         PD_OPT_ANYTLS_SNI="$PD_OPT_ANYTLS_DOMAIN"
@@ -6555,12 +6754,12 @@ menu_anytls_config() {
         PUBLIC_HOST="$PD_OPT_ANYTLS_DOMAIN"
         PD_PUBLIC_HOST="$PD_OPT_ANYTLS_DOMAIN"
 
-        echo ""
-        echo -e "  ${MAGENTA}证书方式${RESET}"
-        echo -e "  [1] auto：已有证书则复用，否则 certbot 申请（推荐）"
-        echo -e "  [2] existing：使用已有证书路径"
-        echo -e "  [3] self-signed：自签证书，仅测试"
-        echo -ne "  选择 [1]: "
+        ui_page 'AnyTLS / 证书'
+        ui_option 1 自动 "$CYAN" '复用证书或用 certbot 申请'
+        ui_option 2 指定已有证书路径
+        ui_option 3 自签证书 "$YELLOW" 仅测试
+        ui_nav
+        ui_prompt '请选择 [1]'
         menu_choice cert_c "1 2 3 B" "1" || return $?
         case "$cert_c" in
             2)
@@ -6575,11 +6774,11 @@ menu_anytls_config() {
         PD_OPT_ANYTLS_PADDING="standard"
         PD_OPT_ANYTLS_REUSE="auto"
     else
-        echo ""
-        echo -e "  ${MAGENTA}legacy SNI${RESET}"
-        echo -e "  ${DIM}  anytls-go 模式仅建议临时测试；SNI 只写入客户端。${RESET}"
-        echo -e "  [1] 不写 SNI  [2] www.microsoft.com  [3] www.apple.com  [4] cloudflare.com"
-        echo -ne "  选择 [1]: "
+        ui_page 'anytls-go / 客户端 SNI'
+        ui_pair 1 '不写 SNI' 2 www.microsoft.com
+        ui_pair 3 www.apple.com 4 cloudflare.com
+        ui_nav
+        ui_prompt '请选择 [1]'
         menu_choice legacy_sni_c "1 2 3 4 B" "1" || return $?
         case "$legacy_sni_c" in
             2) PD_OPT_ANYTLS_SNI="www.microsoft.com" ;;
@@ -6597,14 +6796,13 @@ menu_anytls_config() {
 menu_install() {
     local cc proto
     local -a protocols=(snell hy2 vless anytls)
-    echo -e "  ${MAGENTA}安装协议${RESET}"
-    echo -e "  [1] ${GREEN}Snell${RESET}           ${DIM}v4 / v5 / v6${RESET}     "
-    echo -e "  [2] ${GREEN}Hysteria2${RESET}       ${DIM}Surge + SR${RESET}       "
-    echo -e "  [3] ${GREEN}VLESS Reality${RESET}   ${DIM}Shadowrocket${RESET}     "
-    echo -e "  [4] ${GREEN}AnyTLS${RESET}          ${DIM}Surge + SR${RESET}       "
-    echo -e "  [B] ${DIM}返回主菜单${RESET}                   "
-    echo ""
-    echo -ne "  选择: "
+    ui_page '安装协议'
+    ui_option 1 'Snell        ' "$CYAN" 'v4 / v5 / v6'
+    ui_option 2 'Hysteria2    ' "$CYAN" 'Surge / SR'
+    ui_option 3 'VLESS Reality' "$CYAN" 'Shadowrocket'
+    ui_option 4 'AnyTLS       ' "$CYAN" 'Surge / SR'
+    ui_nav 返回主菜单
+    ui_prompt
     menu_choice cc "1 2 3 4 B" "" || return $?
     proto="${protocols[$((cc - 1))]}"
     if state_installed "$proto"; then
@@ -6626,13 +6824,14 @@ menu_install() {
 menu_protocol_manage_generic() {
     local proto="$1" cc
     while true; do
-        echo ""
-        echo -e "  ${MAGENTA}$(pname "$proto")管理${RESET}"
-        echo "  [1] 查看配置      [2] 升级服务端"
-        echo "  [3] 重启          [4] 停止"
-        echo "  [5] 启动          [6] 日志"
-        echo "  [7] 卸载          [B] 返回  [Q] 退出"
-        echo -ne "  选择: "; menu_choice cc "1 2 3 4 5 6 7 B" "" || return $?
+        ui_page "$(pname "$proto") 管理"
+        ui_pair 1 查看配置 2 升级服务端
+        ui_pair 3 重启服务 4 停止服务 "$YELLOW"
+        ui_pair 5 启动服务 6 查看日志
+        ui_option 7 卸载协议 "$RED"
+        ui_nav
+        ui_prompt
+        menu_choice cc "1 2 3 4 5 6 7 B" "" || return $?
         case "$cc" in
             1) menu_action show_config_only "$proto" ;;
             2) menu_action menu_confirm_update "$proto" ;;
@@ -6659,11 +6858,12 @@ snell_show_mode() {
 
 menu_snell_direct_mode() {
     local current="$1" choice target confirm
-    echo "  Snell v6 直连模式管理（当前 ${current}）"
-    echo "  [1] default    加密和流量整形（推荐）"
-    echo "  [2] unshaped   加密，关闭流量整形"
-    echo "  [B] 返回       [Q] 退出"
-    printf '  选择: '
+    ui_page 'Snell v6 直连模式'
+    printf '  当前模式  %b%s%b\n\n' "$BOLD" "$current" "$RESET"
+    ui_option 1 'default ' "$CYAN" '加密和流量整形（推荐）'
+    ui_option 2 unshaped "$CYAN" '加密，关闭流量整形'
+    ui_nav
+    ui_prompt
     menu_choice choice "1 2 B" "" || return $?
     case "$choice" in 1) target=default ;; 2) target=unshaped ;; *) return 2 ;; esac
     if [ "$current" = "$target" ]; then info "当前已是 ${target}，无需重启"; return 0; fi
@@ -6681,30 +6881,32 @@ menu_snell_manage() {
         version=$(state_get snell version 2>/dev/null || true)
         port=$(state_get snell port 2>/dev/null || true)
         sts="未启用"; [ -f "$SYSTEMD_DIR/shadowtls-snell.service" ] && sts="已启用"
-        echo ""
-        echo -e "  ${MAGENTA}Snell深入管理${RESET}"
-        echo -e "  版本: ${GREEN}v${major} (${version:-未知})${RESET}  端口: ${port:-未知}  ShadowTLS: ${sts}"
+        ui_page "Snell v${major} 管理"
+        printf '  %b%s%b  /  端口 %s\n' "$BOLD" "${version:-未知}" "$RESET" "${port:-未知}"
+        printf '  ShadowTLS  %s\n' "$sts"
         mode=""
         if [ "$major" = 6 ]; then
             mode=$(snell_current_mode)
             snell_show_mode "$mode"
         fi
-        echo "  [1] 查看状态与配置    [2] 输出Surge配置"
-        echo "  [3] 启用ShadowTLS     [4] 修改ShadowTLS"
-        echo "  [5] 关闭ShadowTLS     [6] 升级当前大版本服务端"
-        echo "  [7] 重启              [8] 停止/启动"
-        echo "  [9] 查看日志          [10] 卸载Snell"
+        ui_section '配置与服务'
+        ui_pair 1 查看状态与配置 2 '输出 Surge 配置'
+        ui_pair 3 '启用 ShadowTLS' 4 '修改 ShadowTLS'
+        ui_pair 5 '关闭 ShadowTLS' 6 '升级服务端（当前大版本）'
+        ui_pair 7 重启服务 8 '停止 / 启动' "$YELLOW"
+        ui_pair 9 查看日志 10 '卸载 Snell' "$RED"
         choices="1 2 3 4 5 6 7 8 9 10 B"
         if [ "$mode" = unsafe-raw ] && [ -f "$SYSTEMD_DIR/shadowtls-snell.service" ]; then
-            echo "  [11] 启用 Snell 加密（迁移到 unshaped）"
+            ui_option 11 '启用 Snell 加密' "$CYAN" '转为 unshaped'
             choices+=" 11"
         elif [[ "$mode" = default || "$mode" = unshaped ]] && [ "$sts" = 未启用 ] &&
             [ "$(state_get snell shadowtls_enabled)" = 0 ]; then
-            echo "  [11] Snell v6 直连模式管理"
+            ui_option 11 'Snell v6 直连模式管理'
             choices+=" 11"
         fi
-        echo "  [B] 返回  [Q] 退出"
-        echo -ne "  选择: "; menu_choice cc "$choices" "" || return $?
+        ui_nav
+        ui_prompt
+        menu_choice cc "$choices" "" || return $?
         case "$cc" in
             1) show_status; menu_action show_config_only snell ;;
             2) menu_action show_config_only snell ;;
@@ -6745,7 +6947,7 @@ menu_snell_manage() {
 
 menu_manage() {
     local cc proto status name major
-    echo -e "  ${MAGENTA}协议管理${RESET}"
+    ui_page '协议管理'
     local i=0
     local -a protocols=()
     for proto in $ALL_PROTOS; do
@@ -6760,11 +6962,13 @@ menu_manage() {
         else
             status="${DIM}未安装${RESET}"
         fi
-        printf "  [%s] %-23s %b\n" "$i" "$name" "$status"
+        printf '  %b[%s]%b %-21s  %b\n' "$CYAN" "$i" "$RESET" "$name" "$status"
     done
-    echo -e "  [A] 查看全部配置   [E] 导出配置         "
-    echo -e "  [B] 返回主菜单  [Q] 退出  "
-    echo -ne "  选择: "; menu_choice cc "1 2 3 4 A a E e B" "" || return $?
+    echo
+    ui_pair A 查看全部配置 E 导出配置
+    ui_nav 返回主菜单
+    ui_prompt
+    menu_choice cc "1 2 3 4 A a E e B" "" || return $?
     case "$cc" in
         [1-4])
             proto="${protocols[$((cc - 1))]}"
@@ -6806,10 +7010,9 @@ menu_view() {
 forward_show_rules() {
     local rules id enabled proto listen target target_port name extra status
     rules=$(forward_rules_file)
-    echo ""
-    echo -e "  ${MAGENTA}端口转发列表${RESET}"
+    ui_page '端口转发'
     status=$(forward_runtime_status || true)
-    echo -e "  运行状态: ${CYAN}$status${RESET}"
+    printf '  运行状态  %b%s%b\n' "$BOLD" "$status" "$RESET"
     if [ ! -f "$rules" ] || [ "$(forward_rule_count)" -eq 0 ]; then
         echo -e "  ${DIM}暂无端口转发${RESET}"
         return 0
@@ -6880,14 +7083,13 @@ menu_forwarding() {
     local cc
     while true; do
         forward_show_rules
-        echo ""
-        echo -e "  [1] 添加端口转发                    "
-        echo -e "  [2] 修改端口转发                    "
-        echo -e "  [3] 启用/停用端口转发               "
-        echo -e "  [4] 删除端口转发                    "
-        echo -e "  [5] 检查并修复规则                  "
-        echo -e "  [B] 返回主菜单  [Q] 退出                      "
-        echo -ne "  选择: "; menu_choice cc "1 2 3 4 5 B" "" || return $?
+        ui_section '规则管理'
+        ui_pair 1 添加转发 2 修改转发
+        ui_pair 3 '启用 / 停用' 4 删除转发 "$RED"
+        ui_option 5 检查并修复规则
+        ui_nav 返回主菜单
+        ui_prompt
+        menu_choice cc "1 2 3 4 5 B" "" || return $?
         case "$cc" in
             1) menu_action menu_forward_add ;;
             2) menu_action menu_forward_modify ;;
@@ -6903,13 +7105,13 @@ menu_forwarding() {
 
 menu_system() {
     local cc
-    echo '  诊断与系统工具'
-    echo '  [1] 只读诊断'
-    echo '  [2] BBR 优化'
-    echo '  [3] 安装/升级 BBRv3 内核'
-    echo '  [4] 卸载全部协议'
-    echo '  [B] 返回  [Q] 退出'
-    printf '  选择: '
+    ui_page '诊断与系统工具'
+    ui_option 1 只读诊断
+    ui_option 2 'BBR 优化'
+    ui_option 3 '安装 / 升级 BBRv3 内核' "$YELLOW"
+    ui_option 4 卸载全部协议 "$RED"
+    ui_nav 返回主菜单
+    ui_prompt
     menu_choice cc "1 2 3 4 B" || return $?
     case "$cc" in
         1) menu_action doctor_run 0 ;;
@@ -6928,7 +7130,7 @@ menu_confirm_update() {
         offer="$UPDATE_CURRENT|$UPDATE_TARGET|$UPDATE_CHANNEL|$UPDATE_NAME"
     fi
     IFS='|' read -r current target channel name <<< "$offer"
-    title "更新 $name"
+    ui_page "更新 $name"
     printf '  当前 v%s → 目标 v%s（%s）\n' "${current#v}" "${target#v}" "$channel"
     if [ "$component" = manager ]; then
         echo '  只替换管理脚本，代理服务继续运行。'
@@ -6962,21 +7164,22 @@ menu_update_center() {
     local -a update_choices=() update_offers=() update_rows=()
     while true; do
         if [ "$refresh" = 1 ]; then
-            check_updates menu || warn "部分版本未能确认，其他组件可单独更新"
+            check_updates menu || warn "部分查询失败，其他组件仍可更新"
             refresh=0
         else
-            title "更新中心 · 上次检查结果"
+            ui_page '更新中心 / 上次检查'
             printf '%s\n' "${update_rows[@]}"
         fi
-        printf '\n上次更新（UTC）  '
-        show_update_history 1
-        echo '  [1] 重新检查  [H] 更新历史'
-        echo '  [B] 返回      [Q] 退出'
-        printf '  输入可更新组件的编号，确认后执行: '
+        ui_section '最近更新'
+        show_update_history 1 panel
+        echo
+        ui_pair 1 重新检查 H 更新历史
+        ui_nav
+        ui_prompt '请选择编号，更新前会再次确认'
         menu_choice cc "1 2 3 4 5 6 7 h H B" || return $?
         case "$cc" in
             1) refresh=1 ;;
-            H|h) title '最近 50 次成功更新（UTC）'; show_update_history; menu_pause ;;
+            H|h) ui_page '最近 50 次成功更新'; show_update_history 50 panel; menu_pause ;;
             *)
                 if [ -n "${update_offers[$cc]:-}" ]; then
                     menu_action menu_confirm_update "${update_choices[$cc]}" "${update_offers[$cc]}"
@@ -6991,14 +7194,12 @@ menu_update_center() {
 menu_main() {
     local cc
     while true; do
-        show_status
-        echo '  [1] 安装协议'
-        echo '  [2] 管理协议'
-        echo '  [3] 端口转发'
-        echo '  [4] 诊断与系统工具'
-        echo '  [5] 更新中心'
-        echo '  [Q] 退出'
-        printf '  选择: '
+        show_status panel
+        ui_section '常用操作'
+        ui_pair 1 安装协议 2 管理协议
+        ui_pair 3 端口转发 4 诊断与系统工具
+        ui_pair 5 更新中心 Q 退出 "$DIM"
+        ui_prompt
         menu_choice cc "1 2 3 4 5" || break
         case "$cc" in
             1) menu_action menu_install ;;

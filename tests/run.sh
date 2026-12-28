@@ -24,6 +24,8 @@ export PD_INSTALLED_BIN="$TEST_ROOT/bin/pd"
 export PD_LOCK_FILE="$TEST_ROOT/run/lock/pd-proxy.lock"
 mkdir -p "$PD_BASE_DIR" "$PD_SYSTEMD_DIR" "$TEST_ROOT/bin"
 
+# 让文本断言在终端直接运行和重定向运行时保持一致。
+export NO_COLOR=1
 # shellcheck source=../install.sh
 source "$TEST_SCRIPT"
 [ "${BASH_VERSINFO[0]:-0}" -ge 4 ] || _PD_TMPFILES+=("")
@@ -2498,6 +2500,75 @@ test_home_displays_independent_service_states() {
     ! grep -Eq 'ONLINE|OFFLINE|[╔║◆]' <<< "$output"
 }
 
+test_panel_layouts() {
+    local output COLUMNS=80 ARCH=arm64 OS_PRETTY='Debian GNU/Linux 12 (bookworm)' MEM_AVAIL=1024
+    ALL_PROTOS='snell hy2 anytls'
+    pkey() { echo "$1"; }; psvc() { echo "$1"; }
+    pname() { case "$1" in snell) echo Snell ;; hy2) echo Hysteria2 ;; anytls) echo AnyTLS ;; esac; }
+    state_installed() { [ "$1" != anytls ]; }
+    state_get() { case "$2" in port) echo 443 ;; version) echo v6.0.0 ;; esac; }
+    snell_current_mode() { echo unsafe-raw; }
+    systemctl() {
+        case "$2" in snell) echo active ;; shadowtls-snell) echo failed ;; *) echo inactive ;; esac
+    }
+    SYSTEMD_DIR="$TEST_ROOT/panel"
+    mkdir -p "$SYSTEMD_DIR"
+    : > "$SYSTEMD_DIR/shadowtls-snell.service"
+    output=$(menu_main <<< Q)
+    grep -Eq 'Snell v6 +运行中 +443 +v6.0.0' <<< "$output"
+    grep -Eq 'unsafe-raw 未加密 +/ +ShadowTLS 异常' <<< "$output"
+    grep -Eq '\[1\] 安装协议 +\[2\] 管理协议' <<< "$output"
+    grep -Fq '可用内存 1024 MB' <<< "$output"
+    grep -Fq '真实客户端验证' <<< "$output"
+    if [[ "$output" = *$'\033'* ]]; then return 1; fi
+    COLUMNS=40
+    output=$(menu_main <<< Q)
+    grep -Fxq '  [1] 安装协议' <<< "$output"
+    grep -Fxq '  [2] 管理协议' <<< "$output"
+    grep -Fq '端口 443  /  v6.0.0' <<< "$output"
+    grep -Fxq '    unsafe-raw 未加密' <<< "$output"
+    grep -Fxq '    ShadowTLS 异常' <<< "$output"
+    grep -Eq 'Hysteria2 +已停止' <<< "$output"
+    grep -Eq 'AnyTLS +未安装' <<< "$output"
+}
+
+test_panel_width_and_alignment() {
+    local COLUMNS width output
+    for width in '' unset 0 39 40 63 080 '80+1' 999999999; do
+        COLUMNS=$width
+        ui_measure </dev/null
+        [ "$UI_WIDE" = 0 ]
+    done
+    COLUMNS=64
+    ui_measure </dev/null
+    [ "$UI_WIDE" = 1 ]
+    [ "$(ui_cells 'Snell v6 管理')" = 13 ]
+    output=$(ui_pair 3 '启用 ShadowTLS' 4 '修改 ShadowTLS')
+    [ "$(ui_cells "${output%%\[4\]*}")" = 32 ]
+    COLUMNS=40
+    ui_measure </dev/null
+    [ "$UI_WIDE" = 0 ]
+}
+
+test_panel_update_layout() {
+    local UPDATE_NAME=Hysteria2 UPDATE_STATUS=newer UPDATE_CURRENT=v2.14.1 UPDATE_TARGET=v2.15.0
+    local UPDATE_CHANNEL=正式版 UPDATE_HINT='' output COLUMNS=64
+    ui_measure </dev/null
+    output=$(ui_update_row 5)
+    grep -Eq '\[5\] Hysteria2 +可更新 +v2.14.1 → v2.15.0' <<< "$output"
+    [ "$(ui_cells "$output")" -le 64 ]
+    COLUMNS=40
+    ui_measure </dev/null
+    output=$(ui_update_row 5)
+    grep -Fxq '      v2.14.1 → v2.15.0  正式版' <<< "$output"
+    UPDATE_STATUS=error; UPDATE_CHANNEL=''; UPDATE_TARGET=''
+    UPDATE_HINT='版本查询失败，无法读取 GitHub API，请检查网络或请求限额'
+    output=$(ui_update_row 5)
+    grep -Fq '查询失败' <<< "$output"
+    grep -Fxq '      无法读取 GitHub API' <<< "$output"
+    if grep -Fq '[5]' <<< "$output"; then return 1; fi
+}
+
 test_forward_display_separates_enabled_and_runtime() {
     local UI_RULE_PATH="$TEST_ROOT/ui-forward-rules" output
     printf 'pf0001|1|tcp|12000|198.51.100.20|443|demo\n' > "$UI_RULE_PATH"
@@ -2598,6 +2669,9 @@ run_test "field errors reprompt without losing prior values or exiting" test_men
 run_test "UI results distinguish failure/cancel and preserve write-worker errexit" test_menu_action_reports_failure_without_false_success
 run_test "noninteractive UI pause preserves input" test_menu_pause_does_not_consume_redirected_input
 run_test "home reports Snell and ShadowTLS states independently" test_home_displays_independent_service_states
+run_test "panel keeps status, warnings and navigation readable on wide and narrow screens" test_panel_layouts
+run_test "panel detects width safely and aligns mixed Chinese and ASCII labels" test_panel_width_and_alignment
+run_test "panel shows update keys only for available upgrades and wraps version details" test_panel_update_layout
 run_test "forward enabled flag does not claim runtime success" test_forward_display_separates_enabled_and_runtime
 
 run_test "Surge install/export IPv6 syntax preserves URI brackets and Snell v6 modes" test_surge_export_ipv6_format_and_uri_preservation
