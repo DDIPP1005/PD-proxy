@@ -2007,6 +2007,31 @@ test_service_listener_uses_ss_family_filters() {
     family_is yes ipv6
 }
 
+test_xray_socket_evidence() {
+    local row='LISTEN 0 4096 *:443 *:* users:(("xray",pid=4242,fd=3))' detail rc
+    systemctl() { echo 4242; }
+    ss() {
+        case " $* " in
+            *' -4 '*) return 0 ;;
+            *' -6 '*'-e '*) [ "$detail" != unavailable ] || return 1; echo "$detail" ;;
+            *' -6 '*) echo "$row" ;;
+            *) return 1 ;;
+        esac
+    }
+    detail="$row ino:123 sk:45 v6only:0"
+    [ "$(service_port_family_probe 443 tcp xray ipv4)" = 1 ]
+    [ "$(service_port_family_probe 443 tcp xray ipv6)" = 1 ]
+    if service_port_family_probe 443 tcp anytls ipv4 >/dev/null; then return 1; fi
+    detail="${row/\*:443/[::]:443} v6only:1"
+    [ "$(service_port_family_probe 443 tcp xray ipv4)" = 0 ]
+    for detail in "$row" unavailable "${row/4242/42421} v6only:0" "${row/:443/:1443} v6only:0" \
+        "$row v6only:0 v6only:1" "$row v6only:0"$'\n'"$row v6only:1"; do
+        rc=0
+        service_port_family_probe 443 tcp xray ipv4 >/dev/null || rc=$?
+        [ "$rc" = 2 ]
+    done
+}
+
 test_verified_families_are_recorded_and_enforced() {
     local recorded="$TEST_ROOT/family-state"
     service_port_family_probe() { echo 1; }
@@ -3542,6 +3567,7 @@ run_test "unsupported BBRv3 returns nonzero" test_bbrv3_unsupported_is_nonzero
 run_test "BBRv3 user cancellation returns zero" test_bbrv3_user_cancel_is_zero
 run_test "script entry applies umask 077" test_entry_umask_is_private
 run_test "doctor JSON remains read-only" test_doctor_json_is_read_only
+run_test "Xray dual-stack requires per-socket evidence on the same PID and port" test_xray_socket_evidence
 run_test "VLESS uses chosen SNI consistently in QR, URI and dual-stack exports" test_vless_sni_outputs
 run_test "VLESS legacy settings preserve the previous client name" test_vless_legacy_default
 run_test "VLESS validates targets, SNI lists and fingerprints before probing" test_vless_input_rules

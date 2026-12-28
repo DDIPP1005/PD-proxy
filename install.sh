@@ -1231,7 +1231,27 @@ _service_port_family_probe() {
         }
         END { exit found ? 0 : 1 }
     '; then
-        # Global bindv6only cannot prove the setting of this socket.
+        # Xray may use a single dual-stack TCP socket. Only its per-socket
+        # flag is evidence here, never the host-wide bindv6only default.
+        if [ "$service" = xray ] && [ "$transport" = tcp ]; then
+            sockets=$(ss -H -6 -ltnp -e 2>/dev/null) || return 2
+            awk -v pid="$pid" -v port="$port" '
+                $4 == "[::]:" port || $4 == ":::" port || $4 == "*:" port {
+                    if ($0 !~ ("pid=" pid "([,)]|$)")) next
+                    matches++
+                    for (i=6; i<=NF; i++) {
+                        if ($i == "v6only:0") dual++
+                        if ($i == "v6only:1") single++
+                    }
+                }
+                END {
+                    if (matches == 1 && dual == 1 && !single) print 1
+                    else if (matches == 1 && single == 1 && !dual) print 0
+                    else exit 2
+                }
+            ' <<< "$sockets" || return 2
+            return 0
+        fi
         return 2
     else
         printf '0\n'
