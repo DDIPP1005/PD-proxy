@@ -272,6 +272,67 @@ test_hy2_bad_release_responses() {
     [ "$rc" = 1 ] && [ -z "$result" ] || return 1
 }
 
+test_github_release_queries() {
+    local getter flavor expected_repo result response rc
+    PD_OPT_ANYTLS_SINGBOX_VERSION=""
+    anytls_backend() { echo "$flavor"; }
+    curl_https() {
+        [ "${!#}" = "https://api.github.com/repos/$expected_repo/releases/latest" ] || return 22
+        case " $* " in *' -fsSL --max-redirs 3 '*) ;; *) return 47 ;; esac
+        printf '%s\n' "$response"
+        return "$rc"
+    }
+    while read -r getter flavor expected_repo; do
+        response='{"author":{"tag_name":"ignored"},"tag_name":"v1.2.3","assets":[]}'
+        rc=0
+        [ "$("$getter")" = v1.2.3 ]
+        rc=18
+        if result=$("$getter" 2>/dev/null); then return 1; fi
+        [ -z "$result" ]
+        rc=0
+        for response in '{"tag_name":"v1.2.3"' '{"tag_name":"v1.2.3/other"}' \
+            '{"tag_name":"v1.0.0","tag_name":"v2.0.0"}' '{"nested":{"tag_name":"v1.0.0"}}'; do
+            if result=$("$getter" 2>/dev/null); then return 1; fi
+            [ -z "$result" ]
+        done
+    done <<'REPOS'
+shadowtls_get_version - ihciah/shadow-tls
+vless_get_version - XTLS/Xray-core
+anytls_get_version sing-box SagerNet/sing-box
+anytls_get_version anytls-go anytls/anytls-go
+REPOS
+}
+
+test_release_query_hints_and_pin() {
+    local code hint
+    pname() { echo "$1"; }
+    pkey() { echo "$1"; }
+    state_installed() { return 0; }
+    state_get() { echo v1.0.0; }
+    anytls_backend() { echo sing-box; }
+    curl_https() { echo '{"tag_name":"invalid"}'; return "$code"; }
+    while read -r code hint; do
+        if inspect_update vless 2>/dev/null; then return 1; fi
+        [ -z "$UPDATE_TARGET" ]
+        [[ "$UPDATE_HINT" = *"$hint"* ]]
+    done <<'ERRORS'
+0 发布标签
+6 DNS
+7 无法连接
+18 传输中断
+22 请求限额
+28 超时
+47 跳转
+60 证书
+ERRORS
+    PD_OPT_ANYTLS_SINGBOX_VERSION=1.2.3
+    inspect_update anytls
+    [ "$UPDATE_TARGET" = v1.2.3 ]
+    PD_OPT_ANYTLS_SINGBOX_VERSION='1.2.3/invalid'
+    if inspect_update anytls 2>/dev/null; then return 1; fi
+    [[ "$UPDATE_HINT" = *"指定的 sing-box 版本格式无效"* ]]
+}
+
 test_hy2_release_assets() {
     local ARCH
     download_https() {
@@ -636,7 +697,8 @@ EOF
     if [ "${2:-}" = real_verify ]; then return 0; fi
     verify_running_protocol() {
         echo "verify $*" >> "$UPGRADE_LOG"
-        [ "${FAIL_VERIFY:-0}" = 0 ]
+        # 仅候选程序验证失败，回滚至旧程序后应再次核验。
+        [ "${FAIL_VERIFY:-0}" = 0 ] || [ "$(cat "$(pbin "$component")")" = old ]
     }
 }
 
@@ -721,12 +783,16 @@ write_lock_acquire() { echo lock >> "$BASE_DIR/actions"; }
 write_lock_release() { :; }
 systemctl() { echo unexpected >> "$BASE_DIR/actions"; return 1; }
 get_ip() { echo unexpected >> "$BASE_DIR/actions"; return 1; }
+get_mem() { :; }
+show_status() { ui_measure; echo local-status; }
 curl_https() { sed 's/^VERSION=.*/VERSION="4.10.0"/' "$BASE_DIR/install.sh" > "${!#}"; }
 pname() { echo "$1"; }
 pkey() { echo "$1"; }
 upgrade_protocol() { printf 'upgrade %s\n' "$1" >> "$BASE_DIR/actions"; }
 MOCK
+    # 只在这个模拟入口中允许用标准输入发送菜单退出键。
     awk -v mocks="$dir/mocks" '
+        /^if .*PD_TEST_MODE.*! -t 0/ { print "if false; then"; next }
         /^# 注册协议表/ { while ((getline line < mocks) > 0) print line; close(mocks); injected=1 }
         { print }
         END { if (!injected) exit 1 }
@@ -740,6 +806,7 @@ MOCK
     grep -Fq 'unshaped（保留加密）' <<< "$output"
     grep -Fq '[11] 迁移' <<< "$output"
     grep -Fq '[11] 切换 default / unshaped' <<< "$output"
+    [ "$("$script" --status)" = local-status ]
     output=$("$script" --check-update)
     grep -Fq 'sudo pd --update' <<< "$output"
     [ "$(grep -c '未安装' <<< "$output")" = 5 ]
@@ -747,12 +814,15 @@ MOCK
     "$script" --check-update extra >/dev/null 2>&1 || rc=$?
     [ "$rc" = 2 ]
     [ ! -e "$PD_BASE_DIR/actions" ] && [ ! -e "$PD_STATE_FILE" ] || return 1
+    output=$("$script" <<< Q)
+    grep -q local-status <<< "$output"
+    if grep -q unexpected "$PD_BASE_DIR/actions"; then return 1; fi
     "$script" --update >/dev/null
     [ "$(script_file_version "$PD_INSTALLED_BIN")" = 4.10.0 ]
     grep -Fq " manager $VERSION 4.10.0" "$PD_BASE_DIR/update-history"
     "$script" --upgrade shadowtls
     "$script" --upgrade xray
-    [ "$(cat "$PD_BASE_DIR/actions")" = $'lock\nlock\nupgrade shadowtls\nlock\nupgrade vless' ]
+    [ "$(cat "$PD_BASE_DIR/actions")" = $'lock\nlock\nlock\nupgrade shadowtls\nlock\nupgrade vless' ]
 }
 
 test_upgrade_unchanged_or_changed_offer() {
@@ -811,6 +881,86 @@ test_upgrade_rollback_isolated() {
             *) if grep -Eq 'snell|shadowtls' "$UPGRADE_LOG"; then return 1; fi ;;
         esac
     done
+}
+
+test_failed_rollback_preserves_backup() {
+    local fault recovery rc
+    for fault in copy manifest verify inactive; do
+        setup_upgrade_fixture "recovery-$fault"
+        cp "$STATE_FILE" "$UPGRADE_ROOT/original"
+        rc=0
+        (
+            trap 'cleanup_tmpfiles_from 0' EXIT
+            transaction_begin anytls || exit 91
+            fault_after_change() { printf new > "$(pbin anytls)"; return 23; }
+            case "$fault" in
+                copy)
+                    cp() {
+                        if [[ "$2" = */items/proto_dir ]]; then return 1; fi
+                        command cp "$@"
+                    } ;;
+                manifest) : > "$_PD_TXN_DIR/manifest" ;;
+                verify) verify_running_protocol() { return 1; } ;;
+                inactive) systemctl() { [ "$1" != is-active ]; } ;;
+            esac
+            transaction_run fault_after_change
+        ) > "$UPGRADE_ROOT/result" 2>&1 || rc=$?
+        [ "$rc" = 23 ]
+        recovery=$(find "$BASE_DIR" -type d -name '.recovery-*')
+        [ -d "$recovery" ]
+        [ -z "$(find "$recovery" -prune ! -perm 700 -print)" ]
+        grep -Fq "已保留备份于 $recovery" "$UPGRADE_ROOT/result"
+        grep -Fq 'sudo pd --doctor' "$UPGRADE_ROOT/result"
+        if grep -Fq '已恢复事务前状态' "$UPGRADE_ROOT/result"; then return 1; fi
+        [ "$(cat "$recovery/items/proto_dir/server")" = old ]
+        cmp -s "$recovery/state" "$UPGRADE_ROOT/original"
+        [ -z "$(find "$UPGRADE_ROOT" -name '*.pd-restore-*')" ]
+        if [ "$fault" = copy ] || [ "$fault" = manifest ]; then
+            [ "$(cat "$(pbin anytls)")" = new ]
+        else
+            [ "$(cat "$(pbin anytls)")" = old ]
+        fi
+    done
+}
+
+test_recovery_cleanup_and_stopped_service() {
+    setup_upgrade_fixture stopped-recovery
+    systemctl() {
+        echo "$*" >> "$UPGRADE_LOG"
+        case "$1" in is-active|is-enabled) return 1 ;; esac
+    }
+    transaction_begin anytls
+    printf new > "$(pbin anytls)"
+    transaction_rollback > "$UPGRADE_ROOT/result" 2>&1
+    cleanup_tmpfiles_from 0
+    [ "$(cat "$(pbin anytls)")" = old ]
+    if grep -Eq '^(start|verify) ' "$UPGRADE_LOG"; then return 1; fi
+    [ -z "$(find "$UPGRADE_ROOT" \( -name '.recovery-*' -o -name '*.pd-restore-*' \))" ]
+}
+
+test_rollback_respects_stopped_frontend() {
+    setup_snell_mode_fixture stopped-front
+    systemctl() {
+        echo "$*" >> "$UPGRADE_LOG"
+        [ "${3:-}" != shadowtls-snell ]
+    }
+    transaction_begin snell
+    transaction_rollback > "$UPGRADE_ROOT/result" 2>&1
+    grep -Fq '已恢复事务前状态' "$UPGRADE_ROOT/result"
+    grep -Fxq 'verify 53000 snell' "$UPGRADE_LOG"
+    if grep -Eq '^(verify 443|start shadowtls-snell)' "$UPGRADE_LOG"; then return 1; fi
+}
+
+test_config_address_failure_message() {
+    local ALL_PROTOS=snell result rc=0
+    pkey() { echo snell; }; pname() { echo Snell; }
+    pdir() { echo "$TEST_ROOT"; }
+    state_installed() { return 0; }; state_get() { echo 443; }
+    conf_value() { echo fixture; }
+    snell_output() { err "无法确认公网 IPv4"; return 1; }
+    result=$(show_config 2>&1) || rc=$?
+    [ "$rc" = 1 ]
+    [[ "$result" = *"无法确认公网 IPv4"* && "$result" != *"凭据缺失"* ]]
 }
 
 test_shadowtls_upgrades_independently() {
@@ -1107,6 +1257,8 @@ test_snell_direct_stopped_and_failed_restore() {
     systemctl() { [ "$1" != restart ]; }
     if snell_switch_direct_mode default unshaped > "$UPGRADE_ROOT/result" 2>&1; then return 1; fi
     grep -Fq '回滚未能确认成功' "$UPGRADE_ROOT/result"
+    cleanup_tmpfiles_from 0
+    cmp -s "$BASE_DIR"/.recovery-*/original "$UPGRADE_ROOT/original-conf"
     cmp -s "$SNELL_CONF" "$UPGRADE_ROOT/original-conf"
     cmp -s "$STATE_FILE" "$UPGRADE_ROOT/original-state"
 }
@@ -1498,6 +1650,56 @@ test_ip_https_consensus_and_overrides() {
     [ "$PUBLIC_HOST" = proxy.example.com ]
     [ "$IP" = 203.0.113.7 ]
     [ "$IP6" = 2001:db8::7 ]
+}
+
+test_hostname_single_stack_detection() {
+    local family calls="$TEST_ROOT/host-probes"
+    unset PD_PUBLIC_IPV4 PD_PUBLIC_IPV6 PD_PUBLIC_HOST PD_ANYTLS_DOMAIN
+    systemctl() { return 0; }
+    state_get() { echo 443; }
+    service_port_family_listening() { [ "$family" = dual ] || [ "$4" = "$family" ]; }
+    fetch_public_ip() {
+        echo "$1" >> "$calls"
+        if [ "$1" = 4 ]; then echo 203.0.113.5; else echo 2001:db8::5; fi
+    }
+    family=ipv4
+    PD_PUBLIC_HOST=node.example.com get_ip
+    output_hosts snell
+    [ "$OUTPUT_HOST4" = 203.0.113.5 ] && [ -z "$OUTPUT_HOST6" ] || return 1
+    output_hosts snell
+    [ "$(cat "$calls")" = 4 ]
+    family=ipv6
+    PD_ANYTLS_DOMAIN=node.example.com PD_ANYTLS_BACKEND=sing-box get_ip
+    output_hosts anytls
+    [ -z "$OUTPUT_HOST4" ] && [ "$OUTPUT_HOST6" = '[2001:db8::5]' ] || return 1
+    family=dual
+    output_hosts anytls
+    [ "$OUTPUT_HOST4" = node.example.com ]
+    [ "$(cat "$calls")" = $'4\n6' ]
+}
+
+test_invalid_ipv6_edges() {
+    local ip
+    for ip in :: ::1 2001:db8:: 1:2:3:4:5:6:7:8 1:2:3:4:5:6:7::; do
+        valid_ipv6 "$ip"
+    done
+    for ip in :1:2:3:4:5:6:7:8 1:2:3:4:5:6:7:8: :1::2 1::2: ::1:: 1:2:3:4:5:6:7:8:: :::; do
+        if valid_ipv6 "$ip"; then return 1; fi
+    done
+    curl_https() { echo 2001:db8::1; return 18; }
+    if fetch_public_ip 6 valid_ipv6 >/dev/null; then return 1; fi
+}
+
+test_export_preserves_previous_on_failure() {
+    local BASE_DIR="$TEST_ROOT/export-failure" ALL_PROTOS="snell hy2"
+    mkdir -p "$BASE_DIR"
+    echo previous > "$BASE_DIR/export.conf"
+    detect_os() { :; }; detect_arch() { :; }; get_ip() { :; }
+    pkey() { echo "$1"; }; pname() { echo "$1"; }; state_installed() { return 0; }
+    show_config_only() { [ "$1" != snell ]; }
+    if run_export >/dev/null 2>&1; then return 1; fi
+    [ "$(cat "$BASE_DIR/export.conf")" = previous ]
+    [ -z "$(find "$BASE_DIR" -name '.export.*')" ]
 }
 
 test_no_unknown_endpoint_output() {
@@ -2367,6 +2569,7 @@ test_public_hostname_cannot_bypass_unconfirmed_family() {
     [ -z "$OUTPUT_HOST4" ]
     [ "$OUTPUT_HOST6" = '[2001:db8::10]' ]
     IP6=""
+    fetch_public_ip() { return 1; }
     if output_hosts snell >/dev/null 2>&1; then return 1; fi
     service_port_family_probe() { echo 1; }
     output_hosts snell
@@ -2647,6 +2850,15 @@ test_forward_return_keeps_main_menu_alive() {
     [ "$(cat "$marker")" = center ]
 }
 
+run_test "rollback respects a previously stopped ShadowTLS frontend" test_rollback_respects_stopped_frontend
+run_test "address detection failures are not reported as missing credentials" test_config_address_failure_message
+run_test "failed recovery retains private backups after worker cleanup" test_failed_rollback_preserves_backup
+run_test "successful recovery cleans snapshots and respects stopped services" test_recovery_cleanup_and_stopped_service
+run_test "GitHub release checks reject interrupted, malformed and ambiguous tags" test_github_release_queries
+run_test "release errors have actionable hints and pinned versions are validated" test_release_query_hints_and_pin
+run_test "single-stack hostnames probe only the confirmed family and preserve dual-stack output" test_hostname_single_stack_detection
+run_test "IPv6 boundary colons and interrupted IP lookups are rejected" test_invalid_ipv6_edges
+run_test "failed configuration output preserves the previous export" test_export_preserves_previous_on_failure
 run_test "returning from forwarding keeps the main menu available" test_forward_return_keeps_main_menu_alive
 run_test "ShadowTLS custom SNI input and retained v2 defaults work" test_shadowtls_custom_sni_and_preserved_defaults
 run_test "Snell installs encrypted v6 modes and leaves v4/v5 unchanged" test_snell_new_install_modes

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-# PD-proxy — 多协议代理一键部署脚本 v4.2.5
+# PD-proxy — 多协议代理一键部署脚本 v4.2.6
 # 协议: Snell v4/v5/v6（ShadowTLS 可选）| Hysteria2 | VLESS Reality | AnyTLS
 # 仓库: https://github.com/DDIPP1005/PD-proxy
 # ============================================================
@@ -13,7 +13,7 @@ umask 077
 # bash 4.0+ 必需（关联数组）
 [ "${BASH_VERSINFO[0]:-0}" -ge 4 ] || { echo "需要 Bash 4.0+（Debian/Ubuntu 默认满足；macOS /bin/bash 3.2 不支持），当前: ${BASH_VERSION:-unknown}" >&2; exit 1; }
 
-VERSION="4.2.5"
+VERSION="4.2.6"
 DEFAULT_SCRIPT_URL="https://raw.githubusercontent.com/DDIPP1005/PD-proxy/main/install.sh"
 SCRIPT_URL="${PD_SCRIPT_URL:-$DEFAULT_SCRIPT_URL}"
 _PD_SCRIPT_SOURCE="${BASH_SOURCE[0]}"
@@ -44,7 +44,7 @@ PD-proxy v${VERSION} — 多协议代理一键部署
   pd --stop/start <协议>   停止/启动
   pd --log        <协议>   日志  pd --config    <协议> 配置
   pd --config-all          全部配置  pd --export   导出
-  pd --status              状态  pd --show      详情
+  pd --status              本地状态（不查公网 IP）  pd --show  详情
   pd --doctor [--json]     只读诊断（不代表真实客户端验收）
   pd --bbr                 开启BBR  pd --bbrv3     BBRv3内核
   pd --update              只更新管理脚本，代理服务继续运行
@@ -57,6 +57,7 @@ PD-proxy v${VERSION} — 多协议代理一键部署
 协议: snell (Snell v4/v5/v6；ShadowTLS 可选且可后续启用/关闭) | hy2 | vless | anytls
 升级组件: snell | shadowtls | hy2 | vless | anytls
 Snell 仅在当前大版本内升级，v6 允许 Beta/RC。服务端升级可能中断连接。
+协议回滚不完整时保留受保护的备份，请按提示先检查恢复情况。
 重复安装默认保留现有配置和版本。切换 ShadowTLS 请用 Snell 管理菜单。
 Snell v6 直连时可在 Snell 深入管理 [11] 切换 default / unshaped，确认后只重启 Snell。
 Snell v6 新启用 ShadowTLS 时使用 unshaped（保留加密）。旧 unsafe-raw 节点可在
@@ -498,6 +499,8 @@ valid_ipv6() {
     [[ "$ip" == *:* ]] || return 1
     [[ "$ip" =~ ^[0-9A-Fa-f:]+$ ]] || return 1
     [[ "$ip" != *:::* ]] || return 1
+    [[ "$ip" != :* || "$ip" == ::* ]] || return 1
+    [[ "$ip" != *: || "$ip" == *:: ]] || return 1
     if [[ "$ip" == *::* ]]; then
         [[ "${ip#*::}" != *::* ]] || return 1
         compressed=1
@@ -522,7 +525,8 @@ valid_ipv6() {
 fetch_public_ip() {
     local family="$1" validator="$2" url ip first="" replies=0
     for url in "https://ifconfig.me/ip" "https://api.ipify.org" "https://icanhazip.com"; do
-        ip=$(curl_https "-${family}" -fsS --connect-timeout 2 --max-time 5 "$url" 2>/dev/null | tr -d '[:space:]' || true)
+        ip=$(curl_https "-${family}" -fsS --connect-timeout 2 --max-time 5 "$url" 2>/dev/null) || continue
+        ip=${ip%$'\r'}
         if [ -n "$ip" ] && "$validator" "$ip"; then
             replies=$((replies + 1))
             if [ -z "$first" ]; then
@@ -647,6 +651,14 @@ output_hosts() {
     if [ -n "${PUBLIC_HOST:-}" ] && [ "$allow4" = 1 ] && [ "$allow6" = 1 ]; then
         OUTPUT_HOST4=$(format_proxy_host "$PUBLIC_HOST")
         return 0
+    fi
+    # 设置域名后 get_ip 不预查 IP。单栈时只补查已确认监听的地址族，保留原 SNI。
+    if [ -n "${PUBLIC_HOST:-}" ]; then
+        if [ "$allow4" = 1 ] && [ -z "${IP:-}" ]; then
+            IP=$(fetch_public_ip 4 valid_ipv4) || { err "无法确认公网 IPv4，请设置 PD_PUBLIC_IPV4"; return 1; }
+        elif [ "$allow6" = 1 ] && [ -z "${IP6:-}" ]; then
+            IP6=$(fetch_public_ip 6 valid_ipv6) || { err "无法确认公网 IPv6，请设置 PD_PUBLIC_IPV6"; return 1; }
+        fi
     fi
     [ "$allow4" = 1 ] && [ -n "${IP:-}" ] && OUTPUT_HOST4=$(format_proxy_host "$IP")
     [ "$allow6" = 1 ] && [ -n "${IP6:-}" ] && OUTPUT_HOST6=$(format_proxy_host "$IP6")
@@ -803,8 +815,62 @@ url_escape() {
     printf '%s' "$out"
 }
 
+# 只读 GitHub 发布对象的顶层 tag_name，不把嵌套字段或正文示例当成版本。
 json_tag_name() {
-    sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1
+    LC_ALL=C awk '
+        {
+            line=$0
+            while (match(line, /"([^"\\]|\\.)*"|[][{}]/)) {
+                token=substr(line,RSTART,RLENGTH)
+                line=substr(line,RSTART+RLENGTH)
+                if (depth==0 && (token!="{" || seen++)) { bad=1; exit }
+                if (token=="{" || token=="[") stack[++depth]=token
+                else if (token=="}" || token=="]") {
+                    if (stack[depth--] != (token=="}" ? "{" : "[")) { bad=1; exit }
+                } else if (depth==1 && token=="\"tag_name\"" && line ~ /^[[:space:]]*:/) {
+                    tag=line
+                    if (++count>1 || !sub(/^[[:space:]]*:[[:space:]]*"/,"",tag)) { bad=1; exit }
+                    sub(/".*$/,"",tag)
+                }
+            }
+        }
+        END { if (bad || depth!=0 || count!=1) exit 1; print tag }
+    '
+}
+
+release_failure_hint() {
+    case "$1" in
+        2) if [ "$2" = hy2 ]; then echo "GitHub 未返回有效的 app/v2.x.y 发布标签"
+           else echo "GitHub 未返回有效的 vX.Y.Z 发布标签"; fi ;;
+        6) echo "无法解析 GitHub 域名，请检查 DNS" ;;
+        7) echo "无法连接 GitHub API，请检查网络" ;;
+        22) echo "GitHub API 请求失败，请检查更新源或请求限额" ;;
+        28) echo "GitHub API 请求超时，请稍后重试" ;;
+        47) echo "GitHub API 跳转过多，请检查更新源" ;;
+        60) echo "GitHub HTTPS 证书验证失败" ;;
+        64) echo "指定的 sing-box 版本格式无效" ;;
+        *) echo "GitHub API 传输中断或失败，请检查网络" ;;
+    esac
+}
+
+github_release_version() {
+    local repo="$1" component="$2" payload tag curl_rc
+    # 先确认 curl 完整退出，避免管道吞掉错误或者解析到半截响应。
+    payload=$(curl_https -fsSL --max-redirs 3 --retry 3 --max-time 15 \
+        "https://api.github.com/repos/$repo/releases/latest" 2>/dev/null) || {
+        curl_rc=$?
+        case "$curl_rc" in 6|7|22|28|47|60) ;; *) curl_rc=1 ;; esac
+        err "$repo 版本查询失败，$(release_failure_hint "$curl_rc" "$component")"
+        return "$curl_rc"
+    }
+    tag=$(json_tag_name <<< "$payload") || tag=""
+    if [ "$component" = hy2 ]; then
+        [[ "$tag" =~ ^app/v2\.[0-9]{1,8}\.[0-9]{1,8}$ ]] || tag=""
+    else
+        [[ "$tag" =~ ^v[0-9]{1,8}\.[0-9]{1,8}\.[0-9]{1,8}$ ]] || tag=""
+    fi
+    [ -n "$tag" ] || { err "$repo 版本查询失败，$(release_failure_hint 2 "$component")"; return 2; }
+    printf '%s\n' "${tag#app/}"
 }
 
 snell_manual_html() {
@@ -1682,11 +1748,16 @@ verify_running_protocol() {
     if [ "$proto" = snell ] && [ -f "$SYSTEMD_DIR/shadowtls-snell.service" ]; then
         inner_port=$(conf_value listen "$(pdir snell)/snell.conf" | sed 's/.*://')
         [ -n "$inner_port" ] || { err "Snell 内层监听端口缺失"; return 1; }
+        if [ "${3:-}" = shadowtls-snell ]; then
+            # 回滚前公网前端已经停止，只核验仍应运行的内层。
+            verify_port "$inner_port" snell tcp
+            return $?
+        fi
         verify_shadowtls_stack "$port" "$inner_port" || return 1
         public_svc=shadowtls-snell
     elif [ "$proto" = hy2 ]; then
         hop=$(state_get "$key" hop 2>/dev/null || true)
-        if [ "${hop:-0}" -ge 3 ] 2>/dev/null; then
+        if [ "${hop:-0}" -ge 3 ] 2>/dev/null && [ "${3:-}" != pd-hy2-hop ]; then
             verify_hy2_hop "$port" "$hop" || return 1
         else
             verify_port "$port" "$svc" udp || return 1
@@ -2239,6 +2310,25 @@ assert_owned_resources_safe() {
     fi
 }
 
+# 在管理目录预留私有备份，回滚失败时无需再复制（磁盘可能已满）。
+make_recovery_dir() {
+    local recovery
+    assert_base_dir_safe || return 1
+    recovery=$(mktemp -d "$BASE_DIR/.recovery-XXXXXX") || { err "无法创建恢复目录，已停止"; return 1; }
+    _PD_TMPFILES+=("$recovery")
+    chmod 700 "$recovery" || return 1
+    printf -v "$1" '%s' "$recovery"
+}
+
+retain_recovery() {
+    local path="$1" i
+    for ((i=0; i<${#_PD_TMPFILES[@]}; i++)); do
+        if [ "${_PD_TMPFILES[$i]}" = "$path" ]; then _PD_TMPFILES[$i]=""; fi
+    done
+    err "回滚不完整，已保留备份于 $path"
+    err "请暂停变更，运行 sudo pd --doctor，核对备份和原服务状态后再恢复。请勿分享备份内容。"
+}
+
 _PD_TXN_DIR=""
 _PD_TXN_PROTO=""
 transaction_begin() {
@@ -2246,10 +2336,11 @@ transaction_begin() {
     local -a tx_services=()
     [ -z "$_PD_TXN_DIR" ] || { err "不支持嵌套事务"; return 1; }
     assert_owned_resources_safe "$proto" || return 1
-    mktemp_dir_pd _PD_TXN_DIR
+    make_recovery_dir _PD_TXN_DIR || return 1
     _PD_TXN_PROTO="$proto"
     dir=$(pdir "$proto"); svc=$(psvc "$proto")
     mkdir -p "$_PD_TXN_DIR/items" || return 1
+    : > "$_PD_TXN_DIR/manifest" || return 1
     for label in proto_dir shadow_dir proto_unit shadow_unit hop_unit; do
         path=""
         case "$label" in
@@ -2264,6 +2355,8 @@ transaction_begin() {
             [ ! -L "$path" ] || { err "事务拒绝备份符号链接: $path"; return 1; }
             cp -a "$path" "$_PD_TXN_DIR/items/$label" || { err "事务备份失败: $path"; return 1; }
             printf '%s\t%s\n' "$label" "$path" >> "$_PD_TXN_DIR/manifest" || return 1
+        else
+            printf '%s\t%s\n' - "$path" >> "$_PD_TXN_DIR/manifest" || return 1
         fi
     done
     if [ -f "$STATE_FILE" ]; then
@@ -2290,20 +2383,59 @@ transaction_restore_state() {
         tmp=$(mktemp "$BASE_DIR/.state.XXXXXX") || return 1
         cp -p "$_PD_TXN_DIR/state" "$tmp" || { rm -f "$tmp"; return 1; }
         mv -f "$tmp" "$STATE_FILE" || { rm -f "$tmp"; return 1; }
-    else
+    elif [ -f "$_PD_TXN_DIR/no-state" ]; then
         rm -f "$STATE_FILE" || return 1
+    else
+        return 1
     fi
 }
 
 transaction_rollback() {
-    local rc=0 label path svc active enabled dir
+    [ -n "$_PD_TXN_DIR" ] || return 1
+    if transaction_restore; then
+        info "已恢复事务前状态"
+        transaction_commit
+    else
+        retain_recovery "$_PD_TXN_DIR"
+        _PD_TXN_DIR=""; _PD_TXN_PROTO=""
+        return 1
+    fi
+}
+
+transaction_restore() {
+    local rc=0 label path original svc active enabled stage i primary verify=0 stopped_aux="" found
     local key cur_fw old_fw cur_owned cur_pending
-    local -a tx_services=() tx_paths=()
+    local -a tx_services=() tx_paths=() stages=()
     [ -n "$_PD_TXN_DIR" ] || return 1
     if [ "$_PD_TXN_PROTO" = hy2 ] && grep -q '^ExecStop=-' "$SYSTEMD_DIR/pd-hy2-hop.service" 2>/dev/null; then
         hy2_hop_preflight || { err "旧版 HY2 跳跃表验证失败，无法安全停止服务以回滚"; return 1; }
     fi
     err "操作失败，正在恢复事务前状态..."
+    # 先将全部旧资源暂存到各自目标所在的文件系统，复制失败不会移除现有文件。
+    [ -f "$_PD_TXN_DIR/manifest" ] && [ -s "$_PD_TXN_DIR/services" ] || return 1
+    primary=$(psvc "$_PD_TXN_PROTO") || return 1
+    tx_paths=("$(pdir "$_PD_TXN_PROTO")" "$SYSTEMD_DIR/$primary.service")
+    [ "$_PD_TXN_PROTO" = snell ] && tx_paths+=("$(pdir shadowtls)" "$SYSTEMD_DIR/shadowtls-snell.service")
+    [ "$_PD_TXN_PROTO" = hy2 ] && tx_paths+=("$SYSTEMD_DIR/pd-hy2-hop.service")
+    for path in "${tx_paths[@]}"; do
+        [ ! -L "$path" ] || { err "回滚拒绝覆盖意外符号链接: $path"; return 1; }
+        stage=$(mktemp -d "${path}.pd-restore-XXXXXX") || return 1
+        _PD_TMPFILES+=("$stage")
+        stages+=("$stage")
+        found=0
+        while IFS=$'\t' read -r label original; do
+            [ "$original" = "$path" ] || continue
+            [ "$found" = 0 ] || return 1
+            found=1
+            case "$label" in
+                -) continue ;;
+                proto_dir|shadow_dir|proto_unit|shadow_unit|hop_unit) ;;
+                *) return 1 ;;
+            esac
+            cp -a "$_PD_TXN_DIR/items/$label" "$stage/restore" || { err "回滚暂存失败: $path"; return 1; }
+        done < "$_PD_TXN_DIR/manifest"
+        [ "$found" = 1 ] || { err "恢复清单缺少目标路径，已停止"; return 1; }
+    done
     key=$(pkey "$_PD_TXN_PROTO")
     cur_owned=$(state_get "$key" fw_owned 2>/dev/null || true)
     cur_pending=$(state_get "$key" fw_pending 2>/dev/null || true)
@@ -2320,25 +2452,15 @@ transaction_rollback() {
             systemctl stop "$svc" >/dev/null 2>&1 || rc=1
         fi
     done
-    dir=$(pdir "$_PD_TXN_PROTO")
-    tx_paths=("$dir" "$SYSTEMD_DIR/$(psvc "$_PD_TXN_PROTO").service")
-    [ "$_PD_TXN_PROTO" = snell ] && tx_paths+=("$(pdir shadowtls)" "$SYSTEMD_DIR/shadowtls-snell.service")
-    [ "$_PD_TXN_PROTO" = hy2 ] && tx_paths+=("$SYSTEMD_DIR/pd-hy2-hop.service")
-    for path in "${tx_paths[@]}"; do
-        if [ -L "$path" ]; then
-            err "回滚拒绝删除意外符号链接: $path"; rc=1
-        elif [ -e "$path" ]; then
-            rm -rf -- "$path" || rc=1
+    for ((i=0; i<${#tx_paths[@]}; i++)); do
+        path="${tx_paths[$i]}"; stage="${stages[$i]}"
+        [ ! -L "$path" ] || return 1
+        if [ -e "$path" ]; then mv "$path" "$stage/current" || return 1; fi
+        if [ -e "$stage/restore" ] && ! mv "$stage/restore" "$path"; then
+            if [ -e "$stage/current" ]; then mv "$stage/current" "$path" || retain_recovery "$stage"; fi
+            return 1
         fi
     done
-    if [ -f "$_PD_TXN_DIR/manifest" ]; then
-        while IFS=$'\t' read -r label path; do
-            if [ -L "$path" ]; then
-                err "回滚拒绝覆盖意外符号链接: $path"; rc=1; continue
-            fi
-            cp -a "$_PD_TXN_DIR/items/$label" "$path" || rc=1
-        done < "$_PD_TXN_DIR/manifest"
-    fi
     if [ "$_PD_TXN_PROTO" != shadowtls ]; then transaction_restore_state || rc=1; fi
     systemctl daemon-reload >/dev/null 2>&1 || rc=1
     if [ "$_PD_TXN_PROTO" = hy2 ] && grep -q '^ExecStop=-' "$SYSTEMD_DIR/pd-hy2-hop.service" 2>/dev/null; then
@@ -2358,9 +2480,23 @@ transaction_rollback() {
         elif systemctl is-active --quiet "$svc" 2>/dev/null; then
             systemctl stop "$svc" >/dev/null 2>&1 || rc=1
         fi
+        if systemctl is-active --quiet "$svc" 2>/dev/null; then
+            [ "$active" = 1 ] || rc=1
+        else
+            [ "$active" = 0 ] || rc=1
+        fi
+        if systemctl is-enabled --quiet "$svc" 2>/dev/null; then
+            [ "$enabled" = 1 ] || rc=1
+        else
+            [ "$enabled" = 0 ] || rc=1
+        fi
+        if [ "$svc" = "$primary" ]; then verify="$active"
+        elif [ "$active" = 0 ]; then stopped_aux="$svc"; fi
     done < "$_PD_TXN_DIR/services"
-    _PD_TXN_DIR=""; _PD_TXN_PROTO=""
-    [ "$rc" -eq 0 ] && info "已恢复事务前状态" || err "回滚不完整，请立即检查本机资源"
+    # 原本停止的服务不得为验证而启动。仅检查监听，不重写恢复后的状态。
+    if [ "$verify" = 1 ] && [ "$rc" = 0 ]; then
+        ( verify_running_protocol "$key" verify_only "$stopped_aux" ) || rc=1
+    fi
     return "$rc"
 }
 
@@ -2757,11 +2893,7 @@ repair_anytls_ipv6() {
 # ============================================================
 
 shadowtls_get_version() {
-    local ver
-    ver=$(curl_https -fs --retry 3 --max-time 15 "https://api.github.com/repos/ihciah/shadow-tls/releases/latest" 2>/dev/null \
-        | json_tag_name || true)
-    [[ "$ver" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { err "ShadowTLS 版本检测失败"; return 1; }
-    printf '%s\n' "$ver"
+    github_release_version "ihciah/shadow-tls" shadowtls
 }
 
 shadowtls_installed_version() {
@@ -3005,7 +3137,7 @@ snell_switch_direct_mode() {
         { err "请先检查 Snell 的运行状态和监听"; return 1; }
 
     # 直连切换只写 snell.conf，最后一步原子提交状态。回滚无需操作其他服务或防火墙。
-    mktemp_dir_pd work
+    make_recovery_dir work || return 1
     cp -p "$conf" "$work/original" || { err "备份 Snell 配置失败"; return 1; }
     snell_prepare_mode_config "$work/original" "$work/candidate" "$expected" "$target" || return 1
     atomic_write_file "$conf" 600 < "$work/candidate" || { err "写入 Snell 配置失败"; return 1; }
@@ -3023,6 +3155,7 @@ snell_switch_direct_mode() {
         info "已恢复 $expected 模式，客户端无需修改"
     else
         err "Snell 回滚未能确认成功，请检查配置、服务和监听"
+        retain_recovery "$work"
     fi
     return 1
 }
@@ -3088,14 +3221,7 @@ snell_reconfigure_shadowtls_impl() {
 HY2_RELEASE_REPO="HyNetworks/hysteria"
 
 hy2_get_version() {
-    local tag
-    # GitHub 仓库迁移时 API 会返回 301。传输失败时不能使用已收到的部分响应。
-    tag=$(curl_https -fsSL --max-redirs 3 --retry 3 --max-time 15 \
-        "https://api.github.com/repos/${HY2_RELEASE_REPO}/releases/latest" 2>/dev/null | json_tag_name) \
-        || { err "Hysteria2 无法读取 GitHub 发布信息"; return 1; }
-    [[ "$tag" =~ ^app/v2\.[0-9]{1,8}\.[0-9]{1,8}$ ]] \
-        || { err "Hysteria2 发布标签不符合 app/v2.x.y 格式"; return 2; }
-    printf '%s\n' "${tag#app/}"
+    github_release_version "${HY2_RELEASE_REPO}" hy2
 }
 
 hy2_download() {
@@ -3206,10 +3332,7 @@ hy2_output() {
 
 # ---- VLESS Reality ----
 vless_get_version() {
-    local v
-    v=$(curl_https -fs --retry 3 --max-time 15 "https://api.github.com/repos/XTLS/Xray-core/releases/latest" 2>/dev/null \
-        | json_tag_name || true)
-    [ -n "$v" ] && echo "$v" || die "Xray 版本检测失败，请检查 GitHub 是否可达"
+    github_release_version "XTLS/Xray-core" vless
 }
 
 vless_download() {
@@ -3372,22 +3495,18 @@ anytls_bin_path() {
 
 anytls_get_version() {
     local backend v
-    backend=$(anytls_backend)
+    backend=$(anytls_backend) || return 1
     case "$backend" in
         sing-box)
             if [ -n "${PD_OPT_ANYTLS_SINGBOX_VERSION:-}" ]; then
-                v="$PD_OPT_ANYTLS_SINGBOX_VERSION"
-                case "$v" in v*) ;; *) v="v${v}" ;; esac
+                v="v${PD_OPT_ANYTLS_SINGBOX_VERSION#v}"
+                valid_update_version "$v" || { err "$(release_failure_hint 64 anytls)"; return 64; }
                 echo "$v"
                 return 0
             fi
-            v=$(curl_https -fs --retry 3 --max-time 15 "https://api.github.com/repos/SagerNet/sing-box/releases/latest" 2>/dev/null \
-                | json_tag_name || true)
-            [ -n "$v" ] && echo "$v" || die "sing-box 版本检测失败，请检查 GitHub 是否可达" ;;
-        anytls-go)
-            v=$(curl_https -fs --retry 3 --max-time 15 "https://api.github.com/repos/anytls/anytls-go/releases/latest" 2>/dev/null \
-                | json_tag_name || true)
-            [ -n "$v" ] && echo "$v" || die "AnyTLS 版本检测失败，请检查 GitHub 是否可达" ;;
+            github_release_version SagerNet/sing-box anytls ;;
+        anytls-go) github_release_version anytls/anytls-go anytls ;;
+        *) return 1 ;;
     esac
 }
 
@@ -3729,6 +3848,7 @@ install_protocol() {
         return 0
     fi
     assert_install_target_available "$proto" || return 1
+    get_ip || return 1
     transaction_begin "$proto" || { transaction_discard_unstarted; return 1; }
     transaction_run install_protocol_impl "$proto"
 }
@@ -4070,19 +4190,15 @@ inspect_update() {
                 label="发布类型待确认"
             fi
             [[ "$candidate" = "v$major."* ]] || return 1 ;;
-        anytls)
-            backend=$(anytls_backend) || return 1
-            UPDATE_NAME="AnyTLS ($backend)"
-            candidate=$(anytls_get_version) || return 1 ;;
-        hy2)
-            candidate=$(hy2_get_version) || {
-                case "$?" in
-                    2) UPDATE_HINT="版本查询失败，GitHub 未返回有效的 app/v2.x.y 发布标签" ;;
-                    *) UPDATE_HINT="版本查询失败，无法读取 GitHub API，请检查网络或请求限额" ;;
-                esac
+        anytls|hy2|vless|shadowtls)
+            if [ "$component" = anytls ]; then
+                backend=$(anytls_backend) || return 1
+                UPDATE_NAME="AnyTLS ($backend)"
+            fi
+            candidate=$("${component}_get_version") || {
+                UPDATE_HINT="版本查询失败，$(release_failure_hint "$?" "$component")"
                 return 1
             } ;;
-        vless|shadowtls) candidate=$("${component}_get_version") || return 1 ;;
         *) return 1 ;;
     esac
     valid_update_version "$candidate" || return 1
@@ -4647,30 +4763,25 @@ show_status() {
 show_config() {
     title "协议配置"
     echo -e "${CYAN}══════════════════════════════════════════${RESET}"
-    local has_any=false
+    local has_any=false proto key port credential rc=0
     for proto in $ALL_PROTOS; do
-        local key=$(pkey "$proto")
+        key=$(pkey "$proto")
         if ! state_installed "$key"; then continue; fi
         has_any=true
-        local port=$(state_get "$key" "port")
-        case $proto in
-            snell)
-                local psk
-                psk=$(conf_value "psk" "$(pdir snell)/snell.conf" || true)
-                [ -n "$psk" ] && snell_output "$port" "$psk" || warn "Snell 凭据缺失，已跳过配置输出" ;;
-            hy2)
-                local pass
-                pass=$(yaml_value "password" "$(pdir hy2)/config.yaml" || true)
-                [ -n "$pass" ] && hy2_output "$port" "$pass" || warn "Hysteria2 凭据缺失，已跳过配置输出" ;;
-            vless)
-                local uuid
-                uuid=$(json_value "id" "$(pdir vless)/config.json" || true)
-                [ -n "$uuid" ] && vless_output "$port" "$uuid" || warn "VLESS 凭据缺失，已跳过配置输出" ;;
-            anytls)
-                local pass
-                pass=$(cat "$(pdir anytls)/.password" 2>/dev/null || true)
-                [ -n "$pass" ] && anytls_output "$port" "$pass" || warn "AnyTLS 凭据缺失，已跳过配置输出" ;;
+        port=$(state_get "$key" "port")
+        case "$proto" in
+            snell) credential=$(conf_value "psk" "$(pdir snell)/snell.conf" || true) ;;
+            hy2) credential=$(yaml_value "password" "$(pdir hy2)/config.yaml" || true) ;;
+            vless) credential=$(json_value "id" "$(pdir vless)/config.json" || true) ;;
+            anytls) credential=$(cat "$(pdir anytls)/.password" 2>/dev/null || true) ;;
+            *) continue ;;
         esac
+        if [ -z "$credential" ]; then
+            warn "$(pname "$proto") 凭据缺失，已跳过配置输出"
+            rc=1
+        else
+            "${proto}_output" "$port" "$credential" || rc=1
+        fi
         echo ""
     done
     if ! $has_any; then
@@ -4678,6 +4789,7 @@ show_config() {
         echo ""
     fi
     echo -e "${CYAN}══════════════════════════════════════════${RESET}"
+    return "$rc"
 }
 
 # ============================================================
@@ -6252,7 +6364,7 @@ run_export() {
             if state_installed "$(pkey "$p")"; then
                 echo ""
                 echo "# $(pname "$p")"
-                show_config_only "$p"
+                show_config_only "$p" || { rm -f "$tmp"; return 1; }
             fi
         done
     } > "$tmp" || { rm -f "$tmp"; return 1; }
@@ -6554,6 +6666,7 @@ pd_static_self_test() {
         hy2_get_version hy2_download hy2_configure hy2_output validate_hy2_hop \
         vless_get_version vless_download vless_configure vless_output \
         anytls_backend anytls_get_version anytls_download anytls_configure anytls_service_args anytls_output \
+        github_release_version release_failure_hint transaction_restore retain_recovery menu_config_output \
         check_updates inspect_update menu_update_center manager_latest_version stage_protocol_binary shadowtls_installed_version \
         doctor_run doctor_protocol doctor_protocol_extra; do
         if ! declare -F "$fn" >/dev/null 2>&1; then
@@ -6747,7 +6860,7 @@ menu_anytls_config() {
     if [ "$PD_OPT_ANYTLS_BACKEND" = "sing-box" ]; then
         ui_page 'AnyTLS / 域名'
         printf '  %b每台 VPS 建议使用独立子域名\n  Cloudflare 请选择 DNS only%b\n' "$DIM" "$RESET"
-        menu_field domain_input "域名" "${PUBLIC_HOST:-}" validate_hostname "AnyTLS 域名" || return $?
+        menu_field domain_input "域名" "${PD_OPT_ANYTLS_DOMAIN:-}" validate_hostname "AnyTLS 域名" || return $?
         PD_OPT_ANYTLS_DOMAIN="$domain_input"
         PD_OPT_ANYTLS_SNI="$PD_OPT_ANYTLS_DOMAIN"
         # 让配置输出默认使用该域名，而不是自动探测 IP。
@@ -6821,6 +6934,11 @@ menu_install() {
     return 0
 }
 
+menu_config_output() {
+    get_ip || return 1
+    if [ -n "${1:-}" ]; then show_config_only "$1"; else show_config; fi
+}
+
 menu_protocol_manage_generic() {
     local proto="$1" cc
     while true; do
@@ -6833,7 +6951,7 @@ menu_protocol_manage_generic() {
         ui_prompt
         menu_choice cc "1 2 3 4 5 6 7 B" "" || return $?
         case "$cc" in
-            1) menu_action show_config_only "$proto" ;;
+            1) menu_action menu_config_output "$proto" ;;
             2) menu_action menu_confirm_update "$proto" ;;
             3) menu_action run_write_locked restart_service "$proto" ;;
             4) menu_action run_write_locked stop_service "$proto" ;;
@@ -6908,8 +7026,8 @@ menu_snell_manage() {
         ui_prompt
         menu_choice cc "$choices" "" || return $?
         case "$cc" in
-            1) show_status; menu_action show_config_only snell ;;
-            2) menu_action show_config_only snell ;;
+            1) show_status; menu_action menu_config_output snell ;;
+            2) menu_action menu_config_output snell ;;
             3) menu_prompt_shadowtls_options 0 || return $?; menu_action run_write_locked snell_enable_shadowtls ;;
             4) menu_prompt_shadowtls_options 1 || return $?; menu_action run_write_locked snell_reconfigure_shadowtls ;;
             5)
@@ -6978,7 +7096,7 @@ menu_manage() {
             else
                 menu_protocol_manage_generic "$proto" || true
             fi ;;
-        [Aa]) menu_action show_config ;;
+        [Aa]) menu_action menu_config_output ;;
         [Ee]) menu_action run_write_locked run_export ;;
         [Bb]) return 1 ;;
         [Qq]) info "再见 👋"; exit 0 ;;
@@ -6997,8 +7115,8 @@ menu_view() {
     echo -ne "  选择: "
     menu_choice cc "1 2 3 B" "" || return $?
     case "$cc" in
-        1) menu_action pick_proto "配置" show_config_only ;;
-        2) menu_action show_config ;;
+        1) menu_action pick_proto "配置" menu_config_output ;;
+        2) menu_action menu_config_output ;;
         3) menu_action run_write_locked run_export ;;
         [Bb]) return 1 ;;
         [Qq]) info "再见 👋"; exit 0 ;;
@@ -7251,7 +7369,7 @@ cli_dispatch() {
     case "$action" in
         install)
             [ -z "$proto" ] && die "用法: pd --install <snell|hy2|vless|anytls>"
-            check_root; detect_os; detect_arch; get_ip; get_mem
+            check_root; detect_os; detect_arch; get_mem
             run_write_locked self_install || warn "pd 更新失败，使用缓存版本"
             proto=$(resolve_proto "$proto") || die "未知协议: $proto，可选: snell hy2 vless anytls"
             # CLI 路径：无环境变量时重置为默认值，防止交互菜单污染
@@ -7333,7 +7451,7 @@ case "${1:-}" in
     --show)
         check_root; detect_os; detect_arch; get_ip; get_mem; show_config; exit 0 ;;
     --status|-s)
-        detect_os; detect_arch; get_ip; get_mem; show_status; exit 0 ;;
+        detect_os; detect_arch; get_mem; show_status; exit 0 ;;
     --doctor)
         if [ "${2:-}" = --json ]; then doctor_run 1; else doctor_run 0; fi
         exit $? ;;
@@ -7356,7 +7474,7 @@ esac
 # ============================================================
 
 check_root
-detect_os; detect_arch; get_ip; get_mem
+detect_os; detect_arch; get_mem
 run_write_locked self_install || warn "pd 更新失败，使用缓存版本"
 
 menu_main

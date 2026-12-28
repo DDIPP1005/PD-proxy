@@ -3,7 +3,7 @@
 > 一个 `pd` 命令，部署和管理 Snell、Hysteria2、VLESS Reality、AnyTLS 与独立 IPv4 端口转发。
 
 <p>
-  <kbd>v4.2.5</kbd>
+  <kbd>v4.2.6</kbd>
   <kbd>Debian / Ubuntu</kbd>
   <kbd>amd64 / arm64</kbd>
   <kbd>Surge / Shadowrocket</kbd>
@@ -86,7 +86,7 @@ sudo env PD_SNELL_MAJOR=6 PD_SNELL_V6_MODE=unshaped \
 
 未设置 `PD_SNELL_MAJOR` 时默认安装 v5。脚本优先从 Snell 官方英文发布说明中的真实下载资产解析所选大版本最新版；无法读取时再探测下载源，最后才使用上次成功缓存。要求官方最新版检测失败时直接停止，可设置 `PD_STRICT_LATEST=1`；需要固定具体版本时使用 `PD_SNELL_VERSION=vX.Y.Z`。
 
-本版改动与升级注意事项见 [v4.2.5 发布说明](RELEASE_NOTES.md)。
+本版改动与升级注意事项见 [v4.2.6 发布说明](RELEASE_NOTES.md)。
 
 ## 交互界面
 
@@ -121,15 +121,23 @@ sudo env PD_SNELL_MAJOR=6 PD_SNELL_V6_MODE=unshaped \
 
 - Snell v6 允许 Beta、RC。脚本会识别发布说明和版本后缀。只有数字版本号、缺少明确发布标注时，v6 显示“发布类型待确认”。检查和升级需要能确认官方版本，或显式指定 `PD_SNELL_VERSION`。首次安装仍支持下载源探测和缓存回退。
 - Hysteria2 从 [HyNetworks/hysteria](https://github.com/HyNetworks/hysteria/releases/latest) 查询最新正式版，只接受 `app/v2.x.y` 标签。旧脚本因仓库迁移而查询失败时，将管理脚本更新到 v4.2.4 或更高版本，再执行 `sudo pd --check-update`。无需重装或重启 Hysteria2。
+- ShadowTLS、Hysteria2、Xray 和 AnyTLS 的两个后端查询 GitHub 发布信息时最多跟随三次 HTTPS 跳转。传输中断或版本标签异常会阻止该组件继续安装或升级。更新中心会提示域名解析、连接、超时、请求失败或标签格式等问题。
 - 版本相同会跳过，目标更旧会拒绝降级。执行升级前先下载并校验候选程序，备份完成后切换。启动、端口或监听地址族验证失败时自动尝试回滚。生产验收仍需真实客户端握手或代理请求。
 - 历史记录位于 `/opt/pd/update-history`，只记录成功更新的 UTC 时间、组件和版本变化。安装前及旧版的历史不会补录。
+
+### 如果提示“回滚不完整”
+
+暂停升级、重装和卸载，先运行 `sudo pd --doctor`。脚本会显示仅限 root 访问的备份目录，默认位于 `/opt/pd/.recovery-*`。备份可能包含凭据，请勿上传或公开内容。
+
+- 协议事务的 `manifest` 记录原路径，`items/` 保存对应文件，`services` 记录原来的运行及开机启动状态。对照备份与当前状态，只恢复受影响组件。不要用旧状态文件覆盖其他协议的新变更。
+- Snell 直连模式切换的原配置保存在 `original`。恢复后核对原模式、服务状态和监听地址族，再用真实客户端验证。确认恢复成功后再清理对应的备份目录。
 
 ## 常用命令
 
 | 命令 | 用途 | 权限 |
 |---|---|---|
 | `pd` | 打开交互菜单 | Root |
-| `pd --status` | 查看服务状态 | 普通用户 |
+| `pd --status` | 查看本地服务状态，与首页一样不查询公网 IP | 普通用户 |
 | `pd --show` | 查看状态和全部配置 | 建议 Root |
 | `pd --config <协议>` | 显示单协议配置 | 建议 Root |
 | `pd --config-all` | 显示全部配置 | 建议 Root |
@@ -213,7 +221,7 @@ sudo env PD_LISTEN_FAMILY=ipv6 pd --install snell
 sudo env PD_LISTEN_FAMILY=dual pd --install snell
 ```
 
-支持值：`auto`、`ipv4`、`ipv6`、`dual`。双栈模式启动后必须分别确认两个地址族，否则回滚。仅看到 IPv6 通配监听（`[::]` / `*`）和全局 `bindv6only=0`，不能证明该服务接受 IPv4；无法确认时双栈操作会失败并回滚。`auto` 只记录已确认的监听族。配置输出会重新检查当前监听，旧状态中的可用标记不能单独作为输出依据。只确认一个地址族时，输出该族的公网 IP；`PD_PUBLIC_HOST` 可能解析到另一个地址族，因此只有两个监听族均确认时才作为连接地址输出，TLS SNI 独立保留。没有匹配的公网 IP 时拒绝输出。
+支持值：`auto`、`ipv4`、`ipv6`、`dual`。双栈模式启动后必须分别确认两个地址族，否则回滚。仅看到 IPv6 通配监听（`[::]` / `*`）和全局 `bindv6only=0`，不能证明该服务接受 IPv4；无法确认时双栈操作会失败并回滚。`auto` 只记录已确认的监听族。配置输出会重新检查当前监听，旧状态中的可用标记不能单独作为输出依据。只确认一个地址族时，输出该族的公网 IP；`PD_PUBLIC_HOST` 可能解析到另一个地址族，因此只有两个监听族均确认时才作为连接地址输出，TLS SNI 独立保留。设置域名后，单栈节点优先使用显式指定的 IP，否则只探测已确认监听的地址族。探测失败时可设置 `PD_PUBLIC_IPV4` 或 `PD_PUBLIC_IPV6` 重试。没有匹配地址时拒绝输出，`--export` 会保留上次成功导出的文件。
 
 Surge 配置行的主机与端口是独立字段，IPv6 地址不带方括号；Shadowrocket 分享 URI 和二维码中的 IPv6 地址仍保留方括号。例如配置行使用 `2001:db8::42, 443`，URI 使用 `[2001:db8::42]:443`。安装完成后的输出、`--config`、`--config-all` 和导出采用相同格式。
 
@@ -328,7 +336,8 @@ sudo pd --bbrv3
 | `PD_ANYTLS_SNI=host` | AnyTLS 客户端 SNI |
 | `PD_*_PORT=端口` | 指定对应协议端口 |
 | `PD_LISTEN_FAMILY=auto/ipv4/ipv6/dual` | 监听地址族 |
-| `PD_PUBLIC_HOST=host` | 客户端配置使用的公网域名 |
+| `PD_PUBLIC_HOST=host` | 双栈监听均确认后可使用的公网域名 |
+| `PD_PUBLIC_IPV4` / `PD_PUBLIC_IPV6` | 手动指定对应地址族的公网 IP，仍需检查监听 |
 | `PD_STRICT_CHECKSUM=1` | 缺少所需摘要时拒绝继续 |
 | `PD_SCRIPT_SHA256=...` | 固定管理脚本 SHA-256 |
 | `PD_BBR_BANDWIDTH=2000` | 指定带宽 Mbps |
