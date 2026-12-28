@@ -702,6 +702,221 @@ EOF
     }
 }
 
+setup_vless_fixture() {
+    setup_upgrade_fixture "vless-$1"
+    systemctl() {
+        echo "$*" >> "$UPGRADE_LOG"
+        case "$1" in
+            show) echo "${VL_ACTIVE:-active}" ;;
+            is-active) [ "${VL_ACTIVE:-active}" = active ] ;;
+            restart) [ "${VL_FAIL_RESTART:-0}" = 0 ] ;;
+        esac
+    }
+    VL_ROOT=$(pdir vless)
+    state_set vless port 10443
+    PD_LISTEN_HOST="::"
+    PD_OPT_VLESS_DEST=origin.example:443
+    PD_OPT_VLESS_SNI="sni.example,alt.example,sni.example"
+    PD_OPT_VLESS_FP=chrome
+    PD_OPT_VLESS_TRANSPORT=tcp
+    cat > "$(pbin vless)" <<'MOCK'
+#!/usr/bin/env bash
+case "$1" in
+    x25519) printf 'PrivateKey: %043d\nPassword (PublicKey): %043d\n' 1 2 ;;
+    run) echo "sensitive-diagnostic" >&2
+         [ "$2" = -test ] && [ "$3" = -c ] && [ -s "$4" ] && [ ! -e "$4.invalid" ] ;;
+    *) exit 1 ;;
+esac
+MOCK
+    chmod 755 "$(pbin vless)"
+    timeout() { shift 3; "$@"; }
+    vless_configure 10443 fixture-id >/dev/null
+    select_output_hosts() { OUTPUT_HOST4=192.0.2.10; OUTPUT_HOST6='[2001:db8::1]'; }
+    gen_qr() { printf 'QR %s\n' "$1"; }
+    output_header() { :; }; output_footer() { :; }
+    vless_probe_target() { echo "probe $*" >> "$UPGRADE_LOG"; [ "${BAD_TLS:-0}" = 0 ]; }
+    : > "$UPGRADE_LOG"
+}
+
+test_vless_sni_outputs() {
+    setup_vless_fixture outputs
+    local full plain
+    full=$(vless_output 10443 fixture-id)
+    plain=$(show_config_only vless)
+    [ "$(grep -c 'sni=sni.example&fp=chrome' <<< "$full")" = 3 ]
+    [ "$(grep -c 'sni=sni.example&fp=chrome' <<< "$plain")" = 2 ]
+    [ "$(grep '^vless://' <<< "$full")" = "$plain" ]
+    [[ "$plain" == *'@[2001:db8::1]:10443?'* ]]
+    jq -e '.inbounds[0].streamSettings.realitySettings.serverNames == ["alt.example","sni.example"]' "$VL_ROOT/config.json" >/dev/null
+    printf 'wrong.example\n' > "$VL_ROOT/.sni"
+    if show_config_only vless >/dev/null 2>&1; then return 1; fi
+}
+
+test_vless_legacy_default() {
+    setup_vless_fixture legacy
+    PD_OPT_VLESS_SNI="origin.example,another.example"
+    vless_configure 10443 fixture-id >/dev/null
+    rm "$VL_ROOT/.sni"
+    local output
+    output=$(show_config_only vless)
+    [[ "$output" == *'sni=origin.example&'* ]]
+    [ ! -e "$VL_ROOT/.sni" ]
+    PD_VLESS_DEST=custom.example:443
+    unset PD_VLESS_SNI
+    ( source "$TEST_SCRIPT"; [ "$PD_OPT_VLESS_SNI" = custom.example ] )
+}
+
+test_vless_input_rules() {
+    local invalid
+    vless_valid_names 'first.example,second.example'
+    vless_valid_dest 'origin.example:65535'
+    for invalid in 'first.example,' 'bad..example' 'a.example,,b.example' 'a.example&sid=x' '-a.example' 'localhost' '192.0.2.1'; do
+        if vless_valid_names "$invalid"; then return 1; fi
+    done
+    for invalid in 'example.org' 'a.example:0' 'a.example:65536' 'a.example:80:443' 'a.example:0001'; do
+        if vless_valid_dest "$invalid"; then return 1; fi
+    done
+    setup_vless_fixture inputs
+    vless_prepare_install >/dev/null
+    grep -Fxq 'probe origin.example:443 sni.example' "$UPGRADE_LOG"
+    PD_OPT_VLESS_FP=invalid
+    if vless_prepare_install >/dev/null 2>&1; then return 1; fi
+    PD_OPT_VLESS_FP=chrome
+    if BAD_TLS=1 vless_prepare_install >/dev/null 2>&1; then return 1; fi
+}
+
+test_vless_target_probe() {
+    local mode msg
+    timeout() {
+        [[ "$*" = '-k 2 8 openssl s_client -connect target.example:8443 -servername actual.example -verify_hostname actual.example -verify_return_error -tls1_3 -alpn h2 -no_ign_eof' ]] || return 1
+        echo sensitive-diagnostic
+        case "$mode" in
+            timeout) return 124 ;;
+            cert) echo 'certificate verify failed'; return 1 ;;
+            dns) echo BIO_lookup; return 1 ;;
+            tcp) echo connect:errno; return 1 ;;
+            tls) return 1 ;;
+        esac
+        [ "$mode" = no_h2 ] || echo 'ALPN protocol: h2'
+        [ "$mode" = no_cert ] || echo 'Verify return code: 0 (ok)'
+        return 0
+    }
+    mode=success
+    vless_probe_target target.example:8443 actual.example
+    for mode in timeout cert dns tcp tls no_h2 no_cert; do
+        if msg=$(vless_probe_target target.example:8443 actual.example 2>&1); then return 1; fi
+        [[ -n "$msg" && "$msg" != *sensitive-diagnostic* ]]
+    done
+}
+
+test_vless_preflight_before_stop() {
+    setup_vless_fixture preflight
+    local out
+    stage_protocol_binary() {
+        echo "stage $1 $2" >> "$UPGRADE_LOG"
+        cp "$(pbin vless)" "$3"
+        chmod 755 "$3"
+    }
+    touch "$VL_ROOT/config.json.invalid"
+    if out=$(vless_test_config "$(pbin vless)" "$VL_ROOT/config.json" 2>&1); then return 1; fi
+    [[ "$out" != *sensitive-diagnostic* ]]
+    if upgrade_protocol vless >/dev/null 2>&1; then return 1; fi
+    grep -q '^stage vless ' "$UPGRADE_LOG"
+    if grep -Eq '^(stop|start|restart) ' "$UPGRADE_LOG"; then return 1; fi
+    [ "$(state_get vless version)" = v1.9.0 ]
+}
+
+vless_fixture_change() {
+    vless_reconfigure new.example:8443 chosen.example firefox "$PD_OPT_VLESS_DEST" "$PD_OPT_VLESS_SNI" chrome
+}
+
+test_vless_change() {
+    setup_vless_fixture change
+    local original updated
+    original=$(jq -c 'del(.inbounds[0].streamSettings.realitySettings | .dest,.serverNames)' "$VL_ROOT/config.json")
+    vless_fixture_change >/dev/null
+    updated=$(jq -c 'del(.inbounds[0].streamSettings.realitySettings | .dest,.serverNames)' "$VL_ROOT/config.json")
+    [ "$original" = "$updated" ]
+    grep -Fxq 'probe new.example:8443 chosen.example' "$UPGRADE_LOG"
+    grep -Fxq 'restart xray' "$UPGRADE_LOG"
+    grep -Fxq 'verify vless' "$UPGRADE_LOG"
+    if grep -E 'snell|hysteria|shadowtls|anytls' "$UPGRADE_LOG"; then return 1; fi
+    [[ "$(show_config_only vless)" == *'sni=chosen.example&fp=firefox'* ]]
+    if vless_fixture_change >/dev/null 2>&1; then return 1; fi
+    [ "$(grep -c '^restart ' "$UPGRADE_LOG")" = 1 ]
+}
+
+test_vless_change_rejected() {
+    setup_vless_fixture rejected
+    cp -R "$VL_ROOT" "$UPGRADE_ROOT/before"
+    if BAD_TLS=1 vless_fixture_change >/dev/null 2>&1; then return 1; fi
+    if VL_ACTIVE=activating vless_fixture_change >/dev/null 2>&1; then return 1; fi
+    vless_test_config() { return 1; }
+    if vless_fixture_change >/dev/null 2>&1; then return 1; fi
+    diff -qr "$UPGRADE_ROOT/before" "$VL_ROOT" >/dev/null
+    if grep -Eq '^(stop|start|restart) ' "$UPGRADE_LOG"; then return 1; fi
+}
+
+test_vless_change_rollback() {
+    local mode rc
+    for mode in restart verify; do
+        setup_vless_fixture "rollback-$mode"
+        cp -R "$VL_ROOT" "$UPGRADE_ROOT/before"
+        cp "$STATE_FILE" "$UPGRADE_ROOT/old-state"
+        VL_FAIL_RESTART=0
+        [ "$mode" != restart ] || VL_FAIL_RESTART=1
+        verify_running_protocol() { [ "$mode" != verify ] || [ "${2:-}" = verify_only ]; }
+        set +e
+        ( set -e; vless_fixture_change ) > "$UPGRADE_ROOT/log" 2>&1
+        rc=$?
+        set -e
+        [ "$rc" -ne 0 ]
+        grep -q '已恢复事务前状态' "$UPGRADE_ROOT/log"
+        diff -qr "$UPGRADE_ROOT/before" "$VL_ROOT" >/dev/null
+        cmp "$STATE_FILE" "$UPGRADE_ROOT/old-state"
+        grep -Fxq 'start xray' "$UPGRADE_LOG"
+    done
+}
+
+test_vless_change_inactive_and_fp() {
+    setup_vless_fixture inactive
+    local d="$PD_OPT_VLESS_DEST" n="$PD_OPT_VLESS_SNI"
+    cp "$VL_ROOT/config.json" "$UPGRADE_ROOT/original"
+    vless_reconfigure "$d" "$n" ios "$d" "$n" chrome >/dev/null
+    vless_reconfigure "$d" "$n" ios "$d" "$n" ios >/dev/null
+    [ ! -s "$UPGRADE_LOG" ]
+    cmp "$VL_ROOT/config.json" "$UPGRADE_ROOT/original"
+    VL_ACTIVE=inactive
+    vless_reconfigure new.example:443 new.example ios "$d" "$n" ios >/dev/null
+    if grep -Eq '^(stop|start|restart) ' "$UPGRADE_LOG"; then return 1; fi
+    [ "$(cat "$VL_ROOT/.sni")" = new.example ]
+}
+
+test_vless_menu() {
+    setup_vless_fixture menu
+    run_write_locked() { echo "$*" >> "$UPGRADE_LOG"; }
+    if menu_vless_edit <<< $'new.example:443\n\n\nno' >/dev/null; then return 1; fi
+    [ ! -s "$UPGRADE_LOG" ]
+    menu_vless_edit <<< $'new.example:443\n\n\nyes' >/dev/null
+    grep -q '^vless_reconfigure new.example:443 new.example chrome ' "$UPGRADE_LOG"
+    prompt_protocol_port() { :; }
+    menu_vless_config <<< $'5\nnew.example:8443\nsni.example\n4' >/dev/null
+    [ "$PD_OPT_VLESS_DEST $PD_OPT_VLESS_SNI $PD_OPT_VLESS_FP" = "new.example:8443 sni.example ios" ]
+}
+
+test_vless_doctor() {
+    setup_vless_fixture doctor
+    doctor_add() { printf '%s %s %s\n' "$@"; }
+    local checks
+    checks=$(doctor_protocol_extra vless 10443)
+    [[ "$checks" == *'vless.config ok'* && "$checks" == *'vless.profile ok'* && "$checks" == *'vless.target ok'* ]]
+    printf wrong.example > "$VL_ROOT/.sni"
+    touch "$VL_ROOT/config.json.invalid"
+    checks=$(BAD_TLS=1 doctor_protocol_extra vless 10443)
+    [[ "$checks" == *'vless.config fail'* && "$checks" == *'vless.profile fail'* && "$checks" == *'vless.target warn'* ]]
+    [[ "$checks" != *sensitive-diagnostic* && "$checks" != *fixture-id* ]]
+}
+
 test_upgrade_rejects_stale_backup_before_stop() {
     setup_upgrade_fixture stale
     printf stale > "$(pbin anytls).bak"
@@ -847,6 +1062,7 @@ test_upgrade_unchanged_or_changed_offer() {
 }
 
 test_upgrade_protocol_isolation() {
+    vless_test_config() { :; }
     local component svc
     for component in hy2 vless anytls; do
         setup_upgrade_fixture "success-$component"
@@ -863,6 +1079,7 @@ test_upgrade_protocol_isolation() {
 }
 
 test_upgrade_rollback_isolated() {
+    vless_test_config() { :; }
     local component rc
     for component in hy2 vless anytls shadowtls snell; do
         setup_upgrade_fixture "rollback-$component"
@@ -1519,6 +1736,8 @@ test_ipv6_only_protocol_outputs() {
     local dir="$TEST_ROOT/ipv6-outputs" ipv6="2001:db8::42"
     local snell_standard snell_shadow hy2_single hy2_hop vless anytls all_output
     mkdir -p "$dir/snell" "$dir/hy2" "$dir/vless" "$dir/anytls" "$dir/systemd"
+    vless_check_profile() { :; }
+    printf '{}' > "$dir/vless/config.json"
     printf public-key > "$dir/vless/.pubkey"
     printf short-id > "$dir/vless/.shortid"
     printf 'addons.mozilla.org:443' > "$dir/vless/.dest"
@@ -3323,6 +3542,17 @@ run_test "unsupported BBRv3 returns nonzero" test_bbrv3_unsupported_is_nonzero
 run_test "BBRv3 user cancellation returns zero" test_bbrv3_user_cancel_is_zero
 run_test "script entry applies umask 077" test_entry_umask_is_private
 run_test "doctor JSON remains read-only" test_doctor_json_is_read_only
+run_test "VLESS uses chosen SNI consistently in QR, URI and dual-stack exports" test_vless_sni_outputs
+run_test "VLESS legacy settings preserve the previous client name" test_vless_legacy_default
+run_test "VLESS validates targets, SNI lists and fingerprints before probing" test_vless_input_rules
+run_test "VLESS preflight requires verified TLS 1.3 and h2 and redacts diagnostics" test_vless_target_probe
+run_test "Xray checks current configuration with the candidate before stopping" test_vless_preflight_before_stop
+run_test "VLESS edits preserve credentials, port and other protocols and reject stale choices" test_vless_change
+run_test "VLESS target or native test failure leaves all files and services untouched" test_vless_change_rejected
+run_test "VLESS restart and listener failures restore all settings" test_vless_change_rollback
+run_test "VLESS fingerprint-only and inactive edits never start a service" test_vless_change_inactive_and_fp
+run_test "VLESS menus support custom settings and require confirmation for changes" test_vless_menu
+run_test "VLESS doctor reports drift and target checks without exposing credentials" test_vless_doctor
 
 echo "$passes passed, $failures failed"
 [ "$failures" -eq 0 ]

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-# PD-proxy — 多协议代理一键部署脚本 v4.2.7
+# PD-proxy — 多协议代理一键部署脚本 v4.2.8
 # 协议: Snell v4/v5/v6（ShadowTLS 可选）| Hysteria2 | VLESS Reality | AnyTLS
 # 仓库: https://github.com/DDIPP1005/PD-proxy
 # ============================================================
@@ -13,7 +13,7 @@ umask 077
 # bash 4.0+ 必需（关联数组）
 [ "${BASH_VERSINFO[0]:-0}" -ge 4 ] || { echo "需要 Bash 4.0+（Debian/Ubuntu 默认满足；macOS /bin/bash 3.2 不支持），当前: ${BASH_VERSION:-unknown}" >&2; exit 1; }
 
-VERSION="4.2.7"
+VERSION="4.2.8"
 DEFAULT_SCRIPT_URL="https://raw.githubusercontent.com/DDIPP1005/PD-proxy/main/install.sh"
 SCRIPT_URL="${PD_SCRIPT_URL:-$DEFAULT_SCRIPT_URL}"
 _PD_SCRIPT_SOURCE="${BASH_SOURCE[0]}"
@@ -68,7 +68,9 @@ Snell 深入管理中选择 [11] 迁移，成功后需同步修改客户端模�
   PD_SNELL_MAJOR=4|5|6  PD_SNELL_MODE=shadowtls  PD_SNELL_TLS_VERSION=v3
   PD_SNELL_V6_MODE=default|unshaped（直连模式）  PD_HY2_HOP=5  PD_HY2_HOP_RANGE=30000-30100
   PD_SNELL_PORT=12345  PD_HY2_PORT=23456  PD_VLESS_PORT=34567  PD_ANYTLS_PORT=45678
-  PD_VLESS_DEST=...:443
+  PD_VLESS_DEST=host:443  PD_VLESS_SNI=域名（默认目标域名，多项用逗号分隔，首项用于客户端）
+  PD_VLESS_FP=chrome|firefox|safari|ios|randomized  传输仅支持 TCP + REALITY + Vision
+  协议管理 → VLESS [8] 修改目标、SNI 或指纹。目标变更前检查 TLS 1.3、证书和 HTTP/2。
   PD_SNELL_MANUAL_TIMEOUT=6  PD_SNELL_PROBE_PARALLEL=12  PD_SNELL_VERSION=v6.0.0rc
   PD_BBR_BANDWIDTH=1000  PD_BBR_REGION=asia
   PD_LISTEN_FAMILY=auto  PD_PUBLIC_HOST=proxy.example.com
@@ -148,8 +150,8 @@ PD_OPT_HY2_HOP_RANGE="${PD_HY2_HOP_RANGE:-}"             # start-end，优先于
 
 # VLESS 选项
 PD_OPT_VLESS_DEST="${PD_VLESS_DEST:-addons.mozilla.org:443}"
-PD_OPT_VLESS_SNI="${PD_VLESS_SNI:-addons.mozilla.org}"
-PD_OPT_VLESS_TRANSPORT="${PD_VLESS_TRANSPORT:-tcp}"     # tcp | grpc | ws
+PD_OPT_VLESS_SNI="${PD_VLESS_SNI:-${PD_OPT_VLESS_DEST%:*}}"
+PD_OPT_VLESS_TRANSPORT="${PD_VLESS_TRANSPORT:-tcp}"
 PD_OPT_VLESS_FP="${PD_VLESS_FP:-chrome}"                # chrome | firefox | safari | ios | randomized
 
 # AnyTLS 选项
@@ -357,7 +359,7 @@ write_lock_release() {
 
 write_worker_operation_allowed() {
     case "$1" in
-        snell_migrate_shadowtls_mode|snell_switch_direct_mode) return 0 ;;
+        snell_migrate_shadowtls_mode|snell_switch_direct_mode|vless_reconfigure) return 0 ;;
         self_install|install_protocol|uninstall_protocol|upgrade_protocol|restart_service|stop_service|start_service|run_export|enable_bbr|enable_bbrv3_kernel|remove_all|snell_enable_shadowtls|snell_disable_shadowtls|snell_reconfigure_shadowtls|forward_change|forward_remove_all)
             return 0 ;;
         *) [ "${_PD_WRITE_TEST_MODE:-${PD_TEST_MODE:-0}}" = 1 ] ;;
@@ -1945,6 +1947,9 @@ install_deps() {
     [ -f /etc/ssl/certs/ca-certificates.crt ] || missing="$missing ca-certificates"
     command -v openssl >/dev/null 2>&1 || missing="$missing openssl"
     command -v ss >/dev/null 2>&1 || missing="$missing iproute2"
+    if [ "$proto" = vless ]; then
+        command -v jq >/dev/null 2>&1 || missing="$missing jq"
+    fi
     case "$proto" in
         snell|vless) command -v unzip >/dev/null 2>&1 || missing="$missing unzip" ;;
         anytls)
@@ -3355,56 +3360,126 @@ vless_download() {
     info "Xray-core 下载完成"
 }
 
-vless_configure() {
-    local port="$1" uuid="$2"
-    local dest="${PD_OPT_VLESS_DEST}"
-    local dest_host="${dest%:*}"
-    local sni_list="${PD_OPT_VLESS_SNI}"
-    local transport="${PD_OPT_VLESS_TRANSPORT}"
-    local fp="${PD_OPT_VLESS_FP}"
+vless_valid_dest() {
+    local host="${1%:*}" port="${1##*:}"
+    [[ "$1" == *:* && "$port" =~ ^[1-9][0-9]{0,4}$ && "$port" -le 65535 ]] &&
+        { forward_is_domain "$host" || valid_ipv4 "$host"; }
+}
 
-    validate_hostport "$dest" "PD_VLESS_DEST"
-    validate_hostname "$dest_host" "PD_VLESS_DEST host"
-    case "$transport" in
-        tcp) ;;
-        grpc|ws) warn "VLESS Reality 仅启用 TCP Vision；已忽略 PD_VLESS_TRANSPORT=$transport"; transport="tcp" ;;
-        *) die "PD_VLESS_TRANSPORT 仅支持 tcp，当前: $transport" ;;
+vless_valid_names() {
+    local list="$1" name
+    [[ -n "$list" && "$list" != *, && "$list" != *$'\n'* ]] || return 1
+    while :; do
+        name="${list%%,*}"
+        forward_is_domain "$name" || return 1
+        [[ "$list" == *,* ]] || break
+        list="${list#*,}"
+    done
+}
+
+vless_valid_fp() {
+    case "$1" in chrome|firefox|safari|ios|randomized) return 0 ;; *) return 1 ;; esac
+}
+
+# 目标地址决定连接位置，SNI 决定证书校验名。只检查握手，不发送 HTTP 请求。
+vless_probe_target() {
+    local dest="$1" sni="$2" result rc=0
+    vless_valid_dest "$dest" && forward_is_domain "$sni" || { err "目标或 SNI 格式无效"; return 1; }
+    result=$(LC_ALL=C timeout -k 2 8 openssl s_client -connect "$dest" -servername "$sni" \
+        -verify_hostname "$sni" -verify_return_error -tls1_3 -alpn h2 -no_ign_eof </dev/null 2>&1) || rc=$?
+    # 不回显 OpenSSL 输出（可能含会话密钥）。
+    case "$rc:$result" in
+        0:*) ;;
+        124:*|137:*) err "目标连接或握手超时"; return 1 ;;
+        127:*) err "缺少 timeout 或 openssl"; return 1 ;;
+        *getaddrinfo*|*BIO_lookup*|*"Name or service not known"*) err "目标域名解析失败"; return 1 ;;
+        *"certificate verify failed"*|*"verify error:"*) err "证书验证失败，请检查 SNI、系统时间和 CA"; return 1 ;;
+        *"connect:errno"*|*"Connection refused"*) err "目标 TCP 端口不可达"; return 1 ;;
+        *) err "目标 TLS 1.3 握手失败"; return 1 ;;
     esac
-    case "$fp" in chrome|firefox|safari|ios|randomized) ;; *) die "PD_VLESS_FP 无效: $fp" ;; esac
+    grep -Fxq 'ALPN protocol: h2' <<< "$result" || { err "目标未协商 HTTP/2"; return 1; }
+    grep -Fq 'Verify return code: 0 (ok)' <<< "$result" || { err "无法确认目标证书"; return 1; }
+}
+
+vless_test_config() {
+    local bin="$1" cfg="$2"
+    [ -f "$bin" ] && [ -x "$bin" ] && [ ! -L "$bin" ] && [ -f "$cfg" ] && [ ! -L "$cfg" ] &&
+        timeout -k 2 12 "$bin" run -test -c "$cfg" >/dev/null 2>&1 ||
+        { err "Xray 配置校验失败或超时，请检查程序与配置"; return 1; }
+}
+
+# 旧版没有 .sni，客户端一直使用目标主机名。显式指定多项时首项用于客户端。
+vless_read_profile() {
+    local base="$1" item
+    [ -d "$base" ] && [ ! -L "$base" ] || return 1
+    for item in .dest .fp .transport .pubkey .shortid config.json; do
+        [ -s "$base/$item" ] && [ -f "$base/$item" ] && [ ! -L "$base/$item" ] || return 1
+    done
+    [ ! -L "$base/.sni" ] && [ "$(cat "$base/.transport")" = tcp ] || return 1
+    VL_DEST=$(cat "$base/.dest") || return 1
+    VL_FP=$(cat "$base/.fp") || return 1
+    VL_NAMES="${VL_DEST%:*}"
+    if [ -e "$base/.sni" ]; then
+        [ -f "$base/.sni" ] && VL_NAMES=$(cat "$base/.sni") || return 1
+    fi
+    vless_valid_dest "$VL_DEST" && vless_valid_names "$VL_NAMES" && vless_valid_fp "$VL_FP"
+}
+
+# 只修改 PD 管理的单入站。通过文件读取认证信息，避免放进命令行或诊断消息。
+vless_check_profile() {
+    local base="$1" port="$2"
+    jq -e -s --arg dest "$VL_DEST" --arg names "$VL_NAMES" --arg port "$port" \
+        --rawfile sid "$base/.shortid" --rawfile pub "$base/.pubkey" '
+        length == 1 and (.[0].inbounds | length == 1) and (.[0].inbounds[0] |
+        .protocol == "vless" and (.port | tostring) == $port and
+        (.settings.clients | length == 1) and (.settings.clients[0].id | length > 0) and
+        .settings.clients[0].flow == "xtls-rprx-vision" and
+        .streamSettings.network == "tcp" and .streamSettings.security == "reality" and
+        (.streamSettings.realitySettings |
+        .dest == $dest and (has("target") | not) and (.privateKey | length > 0) and
+        (.serverNames | type == "array") and (($names | split(",")) - .serverNames | length == 0) and
+        ($pub | rtrimstr("\n") | test("^[A-Za-z0-9_-]{43}$")) and
+        ($sid | rtrimstr("\n") | test("^[0-9a-fA-F]{16}$")) and
+        .shortIds == [($sid | rtrimstr("\n"))]))' "$base/config.json" >/dev/null 2>&1
+}
+
+vless_prepare_install() {
+    case "$PD_OPT_VLESS_TRANSPORT" in
+        tcp) ;;
+        grpc|ws) warn "VLESS Reality 仅启用 TCP Vision；忽略其他传输设置" ;;
+        *) err "PD_VLESS_TRANSPORT 仅支持 tcp"; return 1 ;;
+    esac
+    vless_valid_dest "$PD_OPT_VLESS_DEST" || { err "PD_VLESS_DEST 应为域名:端口或 IPv4:端口"; return 1; }
+    vless_valid_names "$PD_OPT_VLESS_SNI" || { err "PD_VLESS_SNI 应为域名，多项用逗号分隔"; return 1; }
+    vless_valid_fp "$PD_OPT_VLESS_FP" || { err "PD_VLESS_FP 无效"; return 1; }
+    step "检查 REALITY 目标的 TLS 1.3、证书和 HTTP/2 ..."
+    vless_probe_target "$PD_OPT_VLESS_DEST" "${PD_OPT_VLESS_SNI%%,*}"
+}
+
+vless_configure() {
+    local port="$1" uuid="$2" base dest="$PD_OPT_VLESS_DEST" snames_json
+    base=$(pdir vless) || return 1
+    snames_json=$(jq -cn --arg names "$PD_OPT_VLESS_SNI" '$names | split(",") | unique') || return 1
 
     step "生成 Reality 密钥..."
     local keys
     keys=$("$(pbin vless)" x25519 2>/dev/null) || die "Xray x25519 密钥生成失败"
     local privkey
-    privkey=$(echo "$keys" | awk '/Private/{print $NF; exit}')
+    privkey=$(awk '/Private/{print $NF; exit}' <<< "$keys")
     local pubkey
-    pubkey=$(echo "$keys" | awk '/Public/{print $NF; exit}')
+    pubkey=$(awk '/Public|^Password:/{print $NF; exit}' <<< "$keys")
     local shortid
-    shortid=$(openssl rand -hex 8 2>/dev/null || head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')
-    [ -n "$privkey" ] || die "Reality 私钥生成失败"
-    [ -n "$pubkey" ] || die "Reality 公钥生成失败"
+    shortid=$(openssl rand -hex 8 2>/dev/null || head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n') || return 1
+    [[ "$privkey" =~ ^[A-Za-z0-9_-]{43}$ && "$pubkey" =~ ^[A-Za-z0-9_-]{43}$ && "$shortid" =~ ^[0-9a-fA-F]{16}$ ]] ||
+        die "Reality 密钥生成结果异常"
     local listen_host="$PD_LISTEN_HOST"
-
-    # 保存配置信息供输出使用
-    printf '%s\n' "$pubkey" | atomic_write_file "$(pdir vless)/.pubkey" 600
-    printf '%s\n' "$shortid" | atomic_write_file "$(pdir vless)/.shortid" 600
-    printf '%s\n' "$dest" | atomic_write_file "$(pdir vless)/.dest" 600
-    printf '%s\n' "$transport" | atomic_write_file "$(pdir vless)/.transport" 600
-    printf '%s\n' "$fp" | atomic_write_file "$(pdir vless)/.fp" 600
-
-    # 构建 serverNames JSON 数组（去重）
-    local snames_json="[\"$(json_escape "$dest_host")\""
-    local seen=" ${dest_host} "
-    for sn in $(echo "$sni_list" | tr ',' ' ' | sort -u); do
-        validate_hostname "$sn" "PD_VLESS_SNI"
-        [ "$sn" = "$dest_host" ] && continue
-        echo "$seen" | grep -q " $sn " 2>/dev/null && continue
-        snames_json="${snames_json}, \"$(json_escape "$sn")\""
-        seen="${seen}${sn} "
-    done
-    snames_json="${snames_json}]"
-
-    atomic_write_file "$(pdir vless)/config.json" 600 <<EOF
+    atomic_write_file "$base/.pubkey" 600 <<< "$pubkey" || return 1
+    atomic_write_file "$base/.shortid" 600 <<< "$shortid" || return 1
+    atomic_write_file "$base/.dest" 600 <<< "$dest" || return 1
+    atomic_write_file "$base/.sni" 600 <<< "$PD_OPT_VLESS_SNI" || return 1
+    atomic_write_file "$base/.transport" 600 <<< tcp || return 1
+    atomic_write_file "$base/.fp" 600 <<< "$PD_OPT_VLESS_FP" || return 1
+    atomic_write_file "$base/config.json" 600 <<EOF || return 1
 {
   "inbounds": [{
     "listen": "$(json_escape "$listen_host")",
@@ -3429,42 +3504,96 @@ vless_configure() {
   "outbounds": [{"protocol": "freedom"}]
 }
 EOF
+    vless_test_config "$(pbin vless)" "$base/config.json"
 }
 
 vless_service_args() {
     echo "run -c $(pdir vless)/config.json"
 }
 
-vless_output() {
-    local port="$1" uuid="$2"
-    local pubkey shortid dest transport fp
-    pubkey=$(cat "$(pdir vless)/.pubkey" 2>/dev/null || true)
-    shortid=$(cat "$(pdir vless)/.shortid" 2>/dev/null || true)
-    [ -n "$uuid" ] && [ -n "$pubkey" ] && [ -n "$shortid" ] || { err "VLESS 凭据不完整，拒绝生成配置"; return 1; }
-    dest=$(cat "$(pdir vless)/.dest" 2>/dev/null || echo "addons.mozilla.org:443")
-    transport=$(cat "$(pdir vless)/.transport" 2>/dev/null || echo "tcp")
-    fp=$(cat "$(pdir vless)/.fp" 2>/dev/null || echo "chrome")
-    local dest_host="${dest%:*}"
-    local host4 host6 link link6
-    select_output_hosts vless || return 1
-    host4="$OUTPUT_HOST4"; host6="$OUTPUT_HOST6"
-    link="vless://${uuid}@${host4}:${port}?encryption=none&security=reality&sni=${dest_host}&fp=${fp}&pbk=${pubkey}&sid=${shortid}&type=${transport}&flow=xtls-rprx-vision#PD-VLESS"
-    [ -n "$host6" ] && link6="vless://${uuid}@${host6}:${port}?encryption=none&security=reality&sni=${dest_host}&fp=${fp}&pbk=${pubkey}&sid=${shortid}&type=${transport}&flow=xtls-rprx-vision#PD-VLESS-IPv6"
+vless_apply_profile() {
+    local base="$1" candidate="$2" dest="$3" names="$4" fp="$5"
+    atomic_write_file "$base/config.json" 600 < "$candidate" || return 1
+    atomic_write_file "$base/.dest" 600 <<< "$dest" || return 1
+    atomic_write_file "$base/.sni" 600 <<< "$names" || return 1
+    atomic_write_file "$base/.fp" 600 <<< "$fp" || return 1
+    if [ "$6" = active ]; then
+        systemctl restart xray || { err "Xray 重启失败"; return 1; }
+        verify_running_protocol vless || { err "Xray 监听复核失败"; return 1; }
+    fi
+}
 
+vless_reconfigure() {
+    local dest="$1" names="$2" fp="$3" base port work bin active
+    local VL_DEST VL_NAMES VL_FP
+    state_installed vless || { err "VLESS 未安装"; return 1; }
+    base=$(pdir vless) || return 1
+    bin=$(pbin vless) || return 1
+    port=$(state_get vless port) || return 1
+    unit_is_pd_owned "$SYSTEMD_DIR/xray.service" &&
+        vless_read_profile "$base" || { err "VLESS 资源或配置异常，拒绝修改"; return 1; }
+    [ "$VL_DEST" = "$4" ] && [ "$VL_NAMES" = "$5" ] && [ "$VL_FP" = "$6" ] ||
+        { err "VLESS 设置已变化，请重新确认"; return 1; }
+    vless_valid_dest "$dest" && vless_valid_names "$names" && vless_valid_fp "$fp" ||
+        { err "目标、SNI 或指纹无效"; return 1; }
+    if [ "$VL_DEST" = "$dest" ] && [ "$VL_NAMES" = "$names" ] && [ "$VL_FP" = "$fp" ]; then
+        info "设置未变化"; return 0
+    fi
+    command -v jq >/dev/null 2>&1 || { err "旧节点修改配置需要 jq，请先安装 jq"; return 1; }
+    vless_check_profile "$base" "$port" || { err "当前配置与 VLESS 记录不一致，拒绝覆盖"; return 1; }
+    if [ "$VL_DEST" = "$dest" ] && [ "$VL_NAMES" = "$names" ]; then
+        atomic_write_file "$base/.fp" 600 <<< "$fp" || return 1
+    else
+        vless_probe_target "$dest" "${names%%,*}" || return 1
+        mktemp_dir_pd work
+        jq --arg dest "$dest" --arg names "$names" '
+            .inbounds[0].streamSettings.realitySettings |=
+            (.dest = $dest | .serverNames = ($names | split(",") | unique))
+        ' "$base/config.json" > "$work/config.json" 2>/dev/null || return 1
+        vless_test_config "$bin" "$work/config.json" || return 1
+        active=$(systemctl show --property=ActiveState --value xray) || { err "无法确认 Xray 状态"; return 1; }
+        case "$active" in active|inactive) ;; *) err "请等待 Xray 状态稳定或先排查服务异常"; return 1 ;; esac
+        transaction_begin vless || { transaction_discard_unstarted; return 1; }
+        if ! grep -Fq "xray $([ "$active" = active ] && echo 1 || echo 0) " "$_PD_TXN_DIR/services"; then
+            transaction_discard_unstarted
+            err "Xray 运行状态已变化，请重新确认"
+            return 1
+        fi
+        transaction_run vless_apply_profile "$base" "$work/config.json" "$dest" "$names" "$fp" "$active" || return 1
+    fi
+    info "设置已保存，请用 sudo pd --config vless 重新导入客户端并验证"
+}
+
+vless_output() {
+    local port="$1" uuid="$2" style="${3:-full}" base pubkey shortid
+    local VL_DEST VL_NAMES VL_FP sni link link6="" query
+    base=$(pdir vless) || return 1
+    vless_read_profile "$base" || { err "VLESS 目标、SNI 或配置文件异常，拒绝输出"; return 1; }
+    if command -v jq >/dev/null 2>&1 && ! vless_check_profile "$base" "$port"; then
+        err "VLESS 配置与客户端记录不一致，拒绝输出"
+        return 1
+    fi
+    pubkey=$(cat "$base/.pubkey") || return 1
+    shortid=$(cat "$base/.shortid") || return 1
+    [ -n "$uuid" ] && [ -n "$pubkey" ] && [ -n "$shortid" ] || { err "VLESS 凭据不完整，拒绝生成配置"; return 1; }
+    select_output_hosts vless || return 1
+    sni="${VL_NAMES%%,*}"
+    query="encryption=none&security=reality&sni=${sni}&fp=${VL_FP}&pbk=${pubkey}&sid=${shortid}&type=tcp&flow=xtls-rprx-vision"
+    link="vless://${uuid}@${OUTPUT_HOST4}:${port}?${query}#PD-VLESS"
+    [ -z "$OUTPUT_HOST6" ] || link6="vless://${uuid}@${OUTPUT_HOST6}:${port}?${query}#PD-VLESS-IPv6"
+    if [ "$style" = plain ]; then
+        printf '%s\n' "$link"
+        [ -z "$link6" ] || printf '%s\n' "$link6"
+        return 0
+    fi
     output_header "VLESS Reality" "$port"
-    echo -e "UUID:   ${GREEN}${uuid}${RESET}"
-    echo -e "目标:   ${DIM}${dest}${RESET}"
-    echo -e "传输:   ${DIM}${transport}${RESET}"
-    echo -e "指纹:   ${DIM}${fp}${RESET}"
-    echo ""
-    echo -e "${YELLOW}⚠ Surge 不支持 VLESS Reality，请用 Shadowrocket${RESET}"
-    echo ""
-    echo -e "${CYAN}[Shadowrocket]${RESET}"
+    printf '目标: %s\nSNI:  %s\n传输: TCP Vision\n指纹: %s\n\n' "$VL_DEST" "$sni" "$VL_FP"
+    echo -e "${CYAN}[客户端导入]${RESET}"
     gen_qr "$link"
     echo ""
     echo -e "${CYAN}[通用链接]${RESET}"
     echo -e "${GREEN}${link}${RESET}"
-    [ -n "${link6:-}" ] && echo -e "${GREEN}${link6}${RESET}"
+    [ -n "$link6" ] && echo -e "${GREEN}${link6}${RESET}"
     output_footer
 }
 
@@ -3885,7 +4014,9 @@ install_protocol_impl() {
         prepare_listen_family
     fi
     require_public_endpoint
-    install_deps "$proto"; install_qrencode
+    install_deps "$proto"
+    if [ "$proto" = vless ]; then vless_prepare_install || return 1; fi
+    install_qrencode
     check_disk "$(pdisk "$proto")"
     if [ "$proto" = "hy2" ] && [ -n "${PD_OPT_HY2_HOP_RANGE:-}" ]; then
         validate_hy2_hop
@@ -4357,6 +4488,9 @@ upgrade_protocol() {
     mktemp_dir_pd staged
     stage_protocol_binary "$proto" "$UPDATE_TARGET" "$staged/candidate" \
         || { err "候选程序下载或校验失败，保留当前服务"; return 1; }
+    if [ "$proto" = vless ]; then
+        vless_test_config "$staged/candidate" "$(pdir vless)/config.json" || return 1
+    fi
     if [ "$proto" = shadowtls ]; then
         systemctl is-active --quiet snell || { err "独立升级 ShadowTLS 需要 Snell 已在运行"; return 1; }
     fi
@@ -4590,21 +4724,9 @@ show_config_only() {
                 [ -n "$host6" ] && echo "# Shadowrocket-IPv6: hysteria2://${pass}@${host6}:${port}?sni=www.bing.com&insecure=1#PD-HY2-IPv6"
             fi ;;
         vless)
-            local uuid pubkey shortid dest transport fp dest_host host4 host6
-            uuid=$(json_value "id" "$(pdir vless)/config.json" || echo "")
-            pubkey=$(cat "$(pdir vless)/.pubkey" 2>/dev/null || echo "")
-            shortid=$(cat "$(pdir vless)/.shortid" 2>/dev/null || echo "")
-            dest=$(cat "$(pdir vless)/.dest" 2>/dev/null || echo "addons.mozilla.org:443")
-            transport=$(cat "$(pdir vless)/.transport" 2>/dev/null || echo "tcp")
-            fp=$(cat "$(pdir vless)/.fp" 2>/dev/null || echo "chrome")
-            [ -n "$uuid" ] && [ -n "$pubkey" ] && [ -n "$shortid" ] \
-                || { err "VLESS 凭据不完整，拒绝生成配置"; return 1; }
-            dest_host="${dest%:*}"
-            select_output_hosts vless || return 1
-            host4="$OUTPUT_HOST4"; host6="$OUTPUT_HOST6"
-            echo "# Surge 不支持 VLESS"
-            echo "vless://${uuid}@${host4}:${port}?encryption=none&security=reality&sni=${dest_host}&fp=${fp}&pbk=${pubkey}&sid=${shortid}&type=${transport}&flow=xtls-rprx-vision#PD-VLESS"
-            [ -n "$host6" ] && echo "vless://${uuid}@${host6}:${port}?encryption=none&security=reality&sni=${dest_host}&fp=${fp}&pbk=${pubkey}&sid=${shortid}&type=${transport}&flow=xtls-rprx-vision#PD-VLESS-IPv6" ;;
+            local uuid
+            uuid=$(json_value "id" "$(pdir vless)/config.json" || true)
+            vless_output "$port" "$uuid" plain || return 1 ;;
         anytls)
             local pass backend padding sni domain cert_mode reuse host4 host6 query="" surge_extra=""
             pass=$(cat "$(pdir anytls)/.password" 2>/dev/null || echo "")
@@ -6900,13 +7022,29 @@ doctor_protocol_extra() {
             fi
             ;;
         vless)
-            conf="$(pdir vless)/config.json"
-            if [ -r "$conf" ] && [ -n "$(json_value id "$conf" 2>/dev/null || true)" ] && grep -q '"protocol"[[:space:]]*:[[:space:]]*"vless"' "$conf" 2>/dev/null; then
-                doctor_add vless.config ok "config.json 可读且 VLESS UUID 存在"
-            else
-                doctor_add vless.config fail "config.json、VLESS protocol 或 UUID 缺失"
+            local base VL_DEST VL_NAMES VL_FP reason
+            base=$(pdir vless)
+            if [ -L "$base" ] || ! unit_is_pd_owned "$SYSTEMD_DIR/xray.service" || ! vless_read_profile "$base"; then
+                doctor_add vless.config fail "VLESS 文件、目标、SNI、指纹或服务归属异常"
+                return 0
             fi
-            ;;
+            if vless_test_config "$(pbin vless)" "$base/config.json" 2>/dev/null; then
+                doctor_add vless.config ok "Xray 原生配置校验通过"
+            else
+                doctor_add vless.config fail "Xray 配置校验失败或超时"
+            fi
+            if ! command -v jq >/dev/null 2>&1; then
+                doctor_add vless.profile warn "缺少 jq，未核对服务端和客户端设置"
+            elif vless_check_profile "$base" "$port"; then
+                doctor_add vless.profile ok "端口、Vision、目标、SNI 与认证标识检查通过"
+            else
+                doctor_add vless.profile fail "VLESS 配置与客户端记录不一致或不符合单入站格式"
+            fi
+            if reason=$(RED= RESET= vless_probe_target "$VL_DEST" "${VL_NAMES%%,*}" 2>&1); then
+                doctor_add vless.target ok "目标 TLS 1.3、证书和 HTTP/2 检查通过"
+            else
+                doctor_add vless.target warn "目标预检未通过：$reason"
+            fi ;;
         anytls)
             pass=$(cat "$(pdir anytls)/.password" 2>/dev/null || true)
             [ -n "$pass" ] && doctor_add anytls.credential ok "AnyTLS 密码存在" \
@@ -6957,7 +7095,7 @@ pd_static_self_test() {
         snell_get_version snell_download snell_configure snell_output snell_installed_major snell_migrate_shadowtls_mode \
         snell_switch_direct_mode snell_prepare_mode_config menu_snell_direct_mode \
         hy2_get_version hy2_download hy2_configure hy2_output validate_hy2_hop \
-        vless_get_version vless_download vless_configure vless_output \
+        vless_get_version vless_download vless_configure vless_output vless_test_config vless_probe_target vless_reconfigure menu_vless_edit \
         anytls_backend anytls_get_version anytls_download anytls_configure anytls_service_args anytls_output \
         forward_change forward_runtime_load forward_compile forward_check_live menu_forwarding \
         github_release_version release_failure_hint transaction_restore retain_recovery menu_config_output \
@@ -7099,13 +7237,16 @@ menu_vless_config() {
         ui_option 2 www.microsoft.com
         ui_option 3 swdist.apple.com
         ui_option 4 dl.google.com
+        ui_option 5 自定义目标与SNI
         ui_nav
         ui_prompt '请选择 [1]'
-        menu_choice cc "1 2 3 4 B" "1" || return $?
+        menu_choice cc "1 2 3 4 5 B" "1" || return $?
         case "$cc" in
             2) PD_OPT_VLESS_DEST="www.microsoft.com:443"; PD_OPT_VLESS_SNI="www.microsoft.com" ;;
             3) PD_OPT_VLESS_DEST="swdist.apple.com:443"; PD_OPT_VLESS_SNI="swdist.apple.com" ;;
             4) PD_OPT_VLESS_DEST="dl.google.com:443"; PD_OPT_VLESS_SNI="dl.google.com" ;;
+            5) menu_field PD_OPT_VLESS_DEST '目标 host:port' "$PD_OPT_VLESS_DEST" vless_valid_dest || return $?
+               menu_field PD_OPT_VLESS_SNI 'SNI，客户端使用首项' "${PD_OPT_VLESS_DEST%:*}" vless_valid_names || return $? ;;
             [Bb]) return 1 ;;
             [Qq]) info "再见 👋"; exit 0 ;;
             *) PD_OPT_VLESS_DEST="addons.mozilla.org:443"; PD_OPT_VLESS_SNI="addons.mozilla.org" ;;
@@ -7206,7 +7347,7 @@ menu_install() {
     ui_page '安装协议'
     ui_option 1 'Snell        ' "$CYAN" 'v4 / v5 / v6'
     ui_option 2 'Hysteria2    ' "$CYAN" 'Surge / SR'
-    ui_option 3 'VLESS Reality' "$CYAN" 'Shadowrocket'
+    ui_option 3 'VLESS Reality' "$CYAN" 'TCP + Vision'
     ui_option 4 'AnyTLS       ' "$CYAN" 'Surge / SR'
     ui_nav 返回主菜单
     ui_prompt
@@ -7233,17 +7374,42 @@ menu_config_output() {
     if [ -n "${1:-}" ]; then show_config_only "$1"; else show_config; fi
 }
 
+menu_vless_edit() {
+    local VL_DEST VL_NAMES VL_FP dest names fp confirm fallback
+    vless_read_profile "$(pdir vless)" || { err "无法读取当前 VLESS 配置"; return 1; }
+    ui_page 'VLESS Reality / 修改配置'
+    echo "  端口和认证信息保持不变。多个 SNI 用逗号分隔，客户端使用第一项。"
+    menu_field dest '目标 host:port' "$VL_DEST" vless_valid_dest || return $?
+    fallback="$VL_NAMES"
+    [ "${dest%:*}" = "${VL_DEST%:*}" ] || fallback="${dest%:*}"
+    menu_field names SNI "$fallback" vless_valid_names || return $?
+    menu_field fp '指纹 chrome/firefox/safari/ios/randomized' "$VL_FP" vless_valid_fp || return $?
+    if [ "$dest" != "$VL_DEST" ] || [ "$names" != "$VL_NAMES" ]; then
+        warn "将替换目标和允许的 SNI 列表。运行中的 Xray 会短暂重启，失败自动尝试回滚。"
+    elif [ "$fp" != "$VL_FP" ]; then
+        info "只更新客户端指纹，无需重启"
+    else
+        info "设置未变化"; return 0
+    fi
+    printf '  目标 %s  SNI %s  指纹 %s\n' "$dest" "$names" "$fp"
+    ui_prompt '输入 yes 确认'
+    IFS= read -r confirm && [ "$confirm" = yes ] || { _PD_MENU_CANCELLED=1; return 2; }
+    run_write_locked vless_reconfigure "$dest" "$names" "$fp" "$VL_DEST" "$VL_NAMES" "$VL_FP"
+}
+
 menu_protocol_manage_generic() {
-    local proto="$1" cc
+    local proto="$1" cc choices="1 2 3 4 5 6 7 B"
+    [ "$proto" != vless ] || choices="1 2 3 4 5 6 7 8 B"
     while true; do
         ui_page "$(pname "$proto") 管理"
         ui_pair 1 查看配置 2 升级服务端
         ui_pair 3 重启服务 4 停止服务 "$YELLOW"
         ui_pair 5 启动服务 6 查看日志
         ui_option 7 卸载协议 "$RED"
+        [ "$proto" != vless ] || ui_option 8 '修改目标、SNI 和指纹' "$CYAN"
         ui_nav
         ui_prompt
-        menu_choice cc "1 2 3 4 5 6 7 B" "" || return $?
+        menu_choice cc "$choices" "" || return $?
         case "$cc" in
             1) menu_action menu_config_output "$proto" ;;
             2) menu_action menu_confirm_update "$proto" ;;
@@ -7252,6 +7418,7 @@ menu_protocol_manage_generic() {
             5) menu_action run_write_locked start_service "$proto" ;;
             6) menu_action show_log "$proto" ;;
             7) menu_action run_write_locked uninstall_protocol "$proto"; return 1 ;;
+            8) menu_action menu_vless_edit ;;
             [Bb]) return 1 ;;
             [Qq]) info "再见 👋"; exit 0 ;;
             *) warn "无效选择" ;;
@@ -7699,7 +7866,7 @@ cli_dispatch() {
             [ -z "${PD_HY2_HOP:-}" ] && PD_OPT_HY2_HOP=0
             [ -z "${PD_HY2_HOP_RANGE:-}" ] && PD_OPT_HY2_HOP_RANGE=""
             [ -z "${PD_VLESS_DEST:-}" ] && PD_OPT_VLESS_DEST="addons.mozilla.org:443"
-            [ -z "${PD_VLESS_SNI:-}" ] && PD_OPT_VLESS_SNI="addons.mozilla.org"
+            [ -z "${PD_VLESS_SNI:-}" ] && PD_OPT_VLESS_SNI="${PD_OPT_VLESS_DEST%:*}"
             [ -z "${PD_VLESS_TRANSPORT:-}" ] && PD_OPT_VLESS_TRANSPORT="tcp"
             [ -z "${PD_VLESS_FP:-}" ] && PD_OPT_VLESS_FP="chrome"
             [ -z "${PD_ANYTLS_BACKEND:-}" ] && PD_OPT_ANYTLS_BACKEND="sing-box"

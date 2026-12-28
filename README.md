@@ -3,7 +3,7 @@
 > 一个 `pd` 命令，部署和管理 Snell、Hysteria2、VLESS Reality、AnyTLS 与 IPv4 / IPv6 端口转发。
 
 <p>
-  <kbd>v4.2.7</kbd>
+  <kbd>v4.2.8</kbd>
   <kbd>Debian / Ubuntu</kbd>
   <kbd>amd64 / arm64</kbd>
   <kbd>Surge / Shadowrocket</kbd>
@@ -31,7 +31,7 @@
 | Snell v4 / v5 / v6 | `snell` | TCP | Surge | 默认选择 v5；v6 支持 `default` / `unshaped` |
 | Snell + ShadowTLS | `snell` | TCP | Surge | ShadowTLS v2 / v3，可后续启用、修改或关闭 |
 | Hysteria2 | `hy2` | UDP | Surge、Shadowrocket | 支持端口跳跃 |
-| VLESS Reality | `vless` | TCP | Shadowrocket | Reality + TCP Vision |
+| VLESS Reality | `vless` | TCP | 支持 REALITY + Vision 的客户端 | Reality + TCP Vision |
 | AnyTLS | `anytls` | TCP | Surge、Shadowrocket | 轻量 TLS 隧道 |
 
 ## 快速开始
@@ -86,7 +86,7 @@ sudo env PD_SNELL_MAJOR=6 PD_SNELL_V6_MODE=unshaped \
 
 未设置 `PD_SNELL_MAJOR` 时默认安装 v5。脚本优先从 Snell 官方英文发布说明中的真实下载资产解析所选大版本最新版；无法读取时再探测下载源，最后才使用上次成功缓存。要求官方最新版检测失败时直接停止，可设置 `PD_STRICT_LATEST=1`；需要固定具体版本时使用 `PD_SNELL_VERSION=vX.Y.Z`。
 
-本版改动与升级注意事项见 [v4.2.7 发布说明](RELEASE_NOTES.md)。
+本版改动与升级注意事项见 [v4.2.8 发布说明](RELEASE_NOTES.md)。
 
 ## 交互界面
 
@@ -207,11 +207,18 @@ sudo env PD_HY2_HOP_RANGE=30000-30100 pd --install hy2
 
 ### VLESS Reality
 
+使用 Xray 的 TCP + REALITY + Vision。安装时可选预设目标或 **[5] 自定义目标与 SNI**。目标是 Xray 连接的 TLS 站点，SNI 是客户端握手使用的域名，二者都与客户端连接的 VPS 地址分开设置。目标为域名时可省略 SNI。指定 IPv4 目标时需提供与证书匹配的域名。
+
 ```bash
 sudo env PD_VLESS_DEST=addons.mozilla.org:443 \
   PD_VLESS_SNI=addons.mozilla.org \
   pd --install vless
 ```
+
+- 安装或修改目标、SNI 前，从服务器检查目标是否能以首个 SNI 完成 TLS 1.3 握手、通过证书链和主机名验证、协商 HTTP/2。失败会停止操作。多个 SNI 用英文逗号分隔，所有列出的域名组成服务端允许列表，仅第一项用于预检、二维码和客户端链接。
+- 在 `sudo pd` → **协议管理 → VLESS Reality → [8]** 修改目标、SNI 列表或客户端指纹，输入 `yes` 确认。端口、监听地址和认证信息保留。目标或 SNI 变化时会替换允许列表，只重启正在运行的 Xray，重启或监听检查失败时自动尝试回滚。已停止的服务保持停止。只改指纹不会重启。服务运行后用 `sudo pd --config vless` 重新导入客户端。
+- 新安装会自动安装缺少的 `jq`。旧节点执行 `sudo pd --update` 后无需重装，原配置未单独记录 SNI 时继续按原目标主机名导出。旧节点修改前如缺少 `jq`，请先执行 `sudo apt-get install jq`。修改仅支持 PD 生成的单入站配置。
+- 安装、变更目标和升级使用 `xray run -test` 检查配置。升级先用候选程序检查现有配置，通过后才会停服。`sudo pd --doctor` 同时检查目标站和配置一致性，缺少 `jq` 时提示跳过一致性检查。目标不可达时给出警告。预检通过仍须使用真实客户端分别验证启用的地址族，见[真实客户端验收](#真实客户端验收)。
 
 ### IPv4、IPv6 与双栈
 
@@ -292,6 +299,7 @@ Doctor 会检查：
 - 协议状态、目录、二进制和 unit；
 - 服务、端口、TCP / UDP 与 IPv4 / IPv6 监听；
 - ShadowTLS 双层、Hysteria2 hop 和防火墙；
+- VLESS 的 Xray 原生配置、客户端记录及目标站 TLS 握手；
 - 公网地址与 BBR 状态。
 
 存在确认故障时返回非零；无法安全判断的项目显示为 `warn`。Doctor 会明确标注真实客户端验收尚未执行；退出码为零或 JSON 的 `ok=true` 只说明没有发现确认故障，不代表代理请求可用。
@@ -323,7 +331,9 @@ sudo pd --bbrv3
 | `PD_STRICT_LATEST=1` | 官方最新版检测失败时拒绝回退 |
 | `PD_HY2_HOP=5` | HY2 连续端口跳跃 |
 | `PD_HY2_HOP_RANGE=30000-30100` | 自定义 HY2 跳跃范围 |
-| `PD_VLESS_DEST=host:443` | Reality 目标地址 |
+| `PD_VLESS_DEST=host:443` | REALITY 目标域名或 IPv4 和端口 |
+| `PD_VLESS_SNI=host` | 允许的域名，默认使用目标域名，首项用于客户端 |
+| `PD_VLESS_FP=chrome` | 客户端指纹，可选 chrome、firefox、safari、ios、randomized |
 | `PD_ANYTLS_SNI=host` | AnyTLS 客户端 SNI |
 | `PD_*_PORT=端口` | 指定对应协议端口 |
 | `PD_LISTEN_FAMILY=auto/ipv4/ipv6/dual` | 监听地址族 |
@@ -354,6 +364,7 @@ sudo pd --bbrv3
 - Debian / Ubuntu
 - amd64 / arm64
 - Bash 4.0+
+- VLESS 安装和修改需要 jq、支持 TLS 1.3 的 OpenSSL 和 timeout。完整回归测试需要 jq。
 - systemd
 - 使用端口转发时需要 nftables、iproute2 及对应地址族的 iptables / ip6tables 和 restore 工具
 - 安装与变更操作需要 Root
