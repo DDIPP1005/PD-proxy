@@ -79,7 +79,7 @@ test_transaction_control_flow() {
     transaction_commit() { return 99; }
     fails_with_die() { die "intentional transaction failure"; }
     _PD_TXN_DIR="$TEST_ROOT/fake-txn"
-    _PD_TXN_PROTO=anytls
+    _PD_TXN_PROTO=vless
     set +e
     transaction_run fails_with_die >/dev/null 2>&1
     local rc=$?
@@ -132,14 +132,14 @@ test_transaction_tmpfiles_are_scoped_and_cleaned() {
     }
 
     mktemp_dir_pd snapshot
-    _PD_TXN_DIR="$snapshot"; _PD_TXN_PROTO=anytls
+    _PD_TXN_DIR="$snapshot"; _PD_TXN_PROTO=vless
     transaction_run txn_make_success
     if find "$tmp_root" -maxdepth 1 \( -name 'pd-*' -o -name 'pd-dir-*' \) -print -quit | grep -q .; then
         return 1
     fi
 
     mktemp_dir_pd snapshot
-    _PD_TXN_DIR="$snapshot"; _PD_TXN_PROTO=anytls
+    _PD_TXN_DIR="$snapshot"; _PD_TXN_PROTO=vless
     set +e
     transaction_run txn_make_failure
     rc=$?
@@ -180,7 +180,7 @@ test_extract_zip_binary_cleans_all_paths() {
 }
 
 test_stage_protocol_binaries() {
-    local root="$TEST_ROOT/stage" proto flavor asset expected target
+    local root="$TEST_ROOT/stage" proto asset expected target
     local TMPDIR="$root/tmp" ARCH=arm64
     mkdir -p "$TMPDIR"
     printf original > "$root/live"
@@ -188,27 +188,23 @@ test_stage_protocol_binaries() {
     pdir() { echo "$root/installed"; }
     state_set() { : > "$root/unexpected"; return 1; }
     systemctl() { : > "$root/unexpected"; return 1; }
-    anytls_backend() { echo "$flavor"; }
     download_https() {
         printf '%s\n' "${1##*/}" > "$root/asset"
         printf '\177ELFraw' > "$2"
     }
     stat() { echo 5000001; }
     extract_zip_binary() { printf '\177ELF%s' "$2" > "$3"; chmod 755 "$3"; }
-    extract_targz_binary() { extract_zip_binary "$@"; }
-    while read -r proto flavor asset expected; do
-        target="$root/$proto-$flavor"
+    while read -r proto asset expected; do
+        target="$root/$proto"
         stage_protocol_binary "$proto" v6.1.0 "$target" >/dev/null
         [ "$(cat "$root/asset")" = "$asset" ]
         [ -x "$target" ]
         [ "$(cat "$target")" = "$(printf '\177ELF%s' "$expected")" ]
     done <<'ASSETS'
-snell - snell-server-v6.1.0-linux-aarch64.zip snell-server
-hy2 - hysteria-linux-arm64 raw
-vless - Xray-linux-arm64-v8a.zip xray
-anytls sing-box sing-box-6.1.0-linux-arm64.tar.gz sing-box
-anytls anytls-go anytls_6.1.0_linux_arm64.zip anytls-server
-shadowtls - shadow-tls-aarch64-unknown-linux-musl raw
+snell snell-server-v6.1.0-linux-aarch64.zip snell-server
+hy2 hysteria-linux-arm64 raw
+vless Xray-linux-arm64-v8a.zip xray
+shadowtls shadow-tls-aarch64-unknown-linux-musl raw
 ASSETS
     [ ! -e "$root/installed" ] && [ ! -e "$root/unexpected" ] || return 1
     [ "$(cat "$root/live")" = original ]
@@ -273,16 +269,14 @@ test_hy2_bad_release_responses() {
 }
 
 test_github_release_queries() {
-    local getter flavor expected_repo result response rc
-    PD_OPT_ANYTLS_SINGBOX_VERSION=""
-    anytls_backend() { echo "$flavor"; }
+    local getter expected_repo result response rc
     curl_https() {
         [ "${!#}" = "https://api.github.com/repos/$expected_repo/releases/latest" ] || return 22
         case " $* " in *' -fsSL --max-redirs 3 '*) ;; *) return 47 ;; esac
         printf '%s\n' "$response"
         return "$rc"
     }
-    while read -r getter flavor expected_repo; do
+    while read -r getter expected_repo; do
         response='{"author":{"tag_name":"ignored"},"tag_name":"v1.2.3","assets":[]}'
         rc=0
         [ "$("$getter")" = v1.2.3 ]
@@ -296,20 +290,17 @@ test_github_release_queries() {
             [ -z "$result" ]
         done
     done <<'REPOS'
-shadowtls_get_version - ihciah/shadow-tls
-vless_get_version - XTLS/Xray-core
-anytls_get_version sing-box SagerNet/sing-box
-anytls_get_version anytls-go anytls/anytls-go
+shadowtls_get_version ihciah/shadow-tls
+vless_get_version XTLS/Xray-core
 REPOS
 }
 
-test_release_query_hints_and_pin() {
+test_release_query_hints() {
     local code hint
     pname() { echo "$1"; }
     pkey() { echo "$1"; }
     state_installed() { return 0; }
     state_get() { echo v1.0.0; }
-    anytls_backend() { echo sing-box; }
     curl_https() { echo '{"tag_name":"invalid"}'; return "$code"; }
     while read -r code hint; do
         if inspect_update vless 2>/dev/null; then return 1; fi
@@ -325,12 +316,6 @@ test_release_query_hints_and_pin() {
 47 跳转
 60 证书
 ERRORS
-    PD_OPT_ANYTLS_SINGBOX_VERSION=1.2.3
-    inspect_update anytls
-    [ "$UPDATE_TARGET" = v1.2.3 ]
-    PD_OPT_ANYTLS_SINGBOX_VERSION='1.2.3/invalid'
-    if inspect_update anytls 2>/dev/null; then return 1; fi
-    [[ "$UPDATE_HINT" = *"指定的 sing-box 版本格式无效"* ]]
 }
 
 test_hy2_release_assets() {
@@ -427,7 +412,7 @@ test_speedtest_target_ownership_and_atomic_rollback() {
 
 test_systemd_dollar_credentials_round_trip() {
     local raw='pre$VAR-${HOME}-$$-post' escaped unit dir="$TEST_ROOT/dollar-systemd"
-    mkdir -p "$dir/anytls"
+    mkdir -p "$dir"
     SYSTEMD_DIR="$dir"
     PD_LISTEN_HOST=0.0.0.0
     escaped=$(systemd_escape_arg "$raw")
@@ -439,14 +424,6 @@ test_systemd_dollar_credentials_round_trip() {
     unit="$SYSTEMD_DIR/shadowtls-snell.service"
     grep -Fq -- '--password pre$$VAR-$${HOME}-$$$$-post' "$unit"
     [ "$(unit_password_value "$unit")" = "$raw" ]
-
-    pdir() { echo "$dir/anytls"; }
-    anytls_backend() { echo anytls-go; }
-    printf '%s\n' "$raw" > "$dir/anytls/.password"
-    write_systemd anytls /opt/anytls/anytls-server "$(anytls_service_args 8443)"
-    unit="$SYSTEMD_DIR/anytls.service"
-    grep -Fq -- '-p pre$$VAR-$${HOME}-$$$$-post' "$unit"
-    [ "$(unit_arg_value -p "$unit")" = "$raw" ]
 }
 
 test_multiline_port_matching_and_recheck() {
@@ -638,9 +615,9 @@ EOF
 test_unowned_firewall_rule_is_untouched() {
     local log="$TEST_ROOT/firewall-log"
     STATE_FILE="$PD_BASE_DIR/firewall-state"
-    printf 'anytls fw_backend=ufw fw_spec=443 fw_proto=tcp fw_owned= status=installed\n' > "$STATE_FILE"
+    printf 'vless fw_backend=ufw fw_spec=443 fw_proto=tcp fw_owned= status=installed\n' > "$STATE_FILE"
     ufw() { printf called >> "$log"; return 0; }
-    firewall_remove_owned anytls
+    firewall_remove_owned vless
     [ ! -e "$log" ]
 }
 
@@ -652,7 +629,6 @@ setup_upgrade_fixture() {
     UPGRADE_LOG="$UPGRADE_ROOT/actions"
     ARCH=amd64
     unset PD_SNELL_VERSION PD_SNELL_MODE PD_SNELL_MAJOR PD_STRICT_LATEST
-    PD_OPT_ANYTLS_SINGBOX_VERSION=""
     mkdir -p "$BASE_DIR" "$SYSTEMD_DIR"
     : > "$UPGRADE_LOG"
     pkey() { if [ "$1" = shadowtls ]; then echo snell; else echo "$1"; fi; }
@@ -664,7 +640,7 @@ setup_upgrade_fixture() {
         case "$1" in shadowtls) echo shadowtls-snell ;; hy2) echo hysteria2 ;; vless) echo xray ;; *) echo "$1" ;; esac
     }
     local component
-    for component in snell shadowtls hy2 vless anytls; do
+    for component in snell shadowtls hy2 vless; do
         mkdir -p "$(pdir "$component")"
         printf old > "$(pbin "$component")"
         printf 'Description=PD-proxy: fixture\nExecStart=%s\n' "$(pbin "$component")" > "$SYSTEMD_DIR/$(psvc "$component").service"
@@ -673,7 +649,6 @@ setup_upgrade_fixture() {
 snell status=installed version=v6.0.0b1 snell_major=6 shadowtls_enabled=1
 hy2 status=installed version=v1.9.0 hop=0
 vless status=installed version=v1.9.0
-anytls status=installed version=v1.9.0 backend=anytls-go
 EOF
     manager_latest_version() { echo 4.10.0; }
     snell_manual_html() { echo '### v6.0.0rc2'; }
@@ -681,7 +656,6 @@ EOF
     shadowtls_get_version() { echo v1.10.0; }
     hy2_get_version() { echo v1.10.0; }
     vless_get_version() { echo v1.10.0; }
-    anytls_get_version() { echo v1.10.0; }
     check_disk() { :; }
     assert_owned_resources_safe() { :; }
     hy2_hop_preflight() { :; }
@@ -840,7 +814,7 @@ test_vless_change() {
     grep -Fxq 'probe new.example:8443 chosen.example' "$UPGRADE_LOG"
     grep -Fxq 'restart xray' "$UPGRADE_LOG"
     grep -Fxq 'verify vless' "$UPGRADE_LOG"
-    if grep -E 'snell|hysteria|shadowtls|anytls' "$UPGRADE_LOG"; then return 1; fi
+    if grep -E 'snell|hysteria|shadowtls' "$UPGRADE_LOG"; then return 1; fi
     [[ "$(show_config_only vless)" == *'sni=chosen.example&fp=firefox'* ]]
     if vless_fixture_change >/dev/null 2>&1; then return 1; fi
     [ "$(grep -c '^restart ' "$UPGRADE_LOG")" = 1 ]
@@ -919,19 +893,20 @@ test_vless_doctor() {
 
 test_upgrade_rejects_stale_backup_before_stop() {
     setup_upgrade_fixture stale
-    printf stale > "$(pbin anytls).bak"
-    if upgrade_protocol anytls >/dev/null 2>&1; then return 1; fi
+    printf stale > "$(pbin vless).bak"
+    if upgrade_protocol vless >/dev/null 2>&1; then return 1; fi
     [ ! -s "$UPGRADE_LOG" ]
-    [ "$(cat "$(pbin anytls).bak")" = stale ]
+    [ "$(cat "$(pbin vless).bak")" = stale ]
 }
 
 test_upgrade_stops_when_backup_creation_fails() {
     setup_upgrade_fixture backup
+    vless_test_config() { :; }
     cp() { return 1; }
-    if upgrade_protocol anytls > "$UPGRADE_ROOT/result" 2>&1; then return 1; fi
+    if upgrade_protocol vless > "$UPGRADE_ROOT/result" 2>&1; then return 1; fi
     grep -q '事务备份失败' "$UPGRADE_ROOT/result"
-    [ "$(cat "$(pbin anytls)")" = old ]
-    [ "$(cat "$UPGRADE_LOG")" = 'stage anytls v1.10.0' ]
+    [ "$(cat "$(pbin vless)")" = old ]
+    [ "$(cat "$UPGRADE_LOG")" = 'stage vless v1.10.0' ]
 }
 
 test_update_checks_read_only_and_partial_failure() {
@@ -941,8 +916,7 @@ test_update_checks_read_only_and_partial_failure() {
     output=$(check_updates)
     grep -Fq "PD 管理脚本  v$VERSION → v4.10.0" <<< "$output"
     grep -Fq 'v6.0.0b1 → v6.0.0rc2  RC' <<< "$output"
-    grep -Fq 'AnyTLS (anytls-go)' <<< "$output"
-    [ "$(grep -c '可更新' <<< "$output")" = 6 ]
+    [ "$(grep -c '可更新' <<< "$output")" = 5 ]
     rm "$SYSTEMD_DIR/shadowtls-snell.service"
     shadowtls_get_version() { echo unexpected >> "$UPGRADE_LOG"; }
     snell_manual_html() { echo '### v6.0.0 Beta'; }
@@ -1016,6 +990,12 @@ MOCK
     cp "$ROOT/install.sh" "$PD_BASE_DIR/install.sh"
     [ "$("$script" --version)" = "PD-proxy v$VERSION" ]
     output=$("$script" --help)
+    if grep -Eiq 'anytls|sing-box|certbot' <<< "$output"; then return 1; fi
+    local action
+    for action in --install --uninstall --upgrade --config --restart --stop --start --log; do
+        if "$script" "$action" anytls > /dev/null 2>&1; then return 1; fi
+    done
+    [ ! -e "$PD_BASE_DIR/actions" ]
     grep -Fq -- '--check-update' <<< "$output"
     grep -Fq -- '--forward-refresh' <<< "$output"
     grep -Fq 'shadowtls' <<< "$output"
@@ -1025,7 +1005,7 @@ MOCK
     [ "$("$script" --status)" = local-status ]
     output=$("$script" --check-update)
     grep -Fq 'sudo pd --update' <<< "$output"
-    [ "$(grep -c '未安装' <<< "$output")" = 5 ]
+    [ "$(grep -c '未安装' <<< "$output")" = 4 ]
     rc=0
     "$script" --check-update extra >/dev/null 2>&1 || rc=$?
     [ "$rc" = 2 ]
@@ -1045,7 +1025,7 @@ test_upgrade_unchanged_or_changed_offer() {
     setup_upgrade_fixture skip
     snell_manual_html() { echo '### v6.0.0b1'; }
     upgrade_protocol snell >/dev/null
-    if upgrade_protocol anytls 'v1.9.0|v1.10.1|正式版|AnyTLS (anytls-go)' >/dev/null 2>&1; then return 1; fi
+    if upgrade_protocol hy2 'v1.9.0|v1.10.1|正式版|hy2' >/dev/null 2>&1; then return 1; fi
     hy2_get_version() { echo v1.8.0; }
     if upgrade_protocol hy2 >/dev/null 2>&1; then return 1; fi
     stage_protocol_binary() { return 1; }
@@ -1064,7 +1044,7 @@ test_upgrade_unchanged_or_changed_offer() {
 test_upgrade_protocol_isolation() {
     vless_test_config() { :; }
     local component svc
-    for component in hy2 vless anytls; do
+    for component in hy2 vless; do
         setup_upgrade_fixture "success-$component"
         svc=$(psvc "$component")
         upgrade_protocol "$component" > "$UPGRADE_ROOT/output"
@@ -1081,7 +1061,7 @@ test_upgrade_protocol_isolation() {
 test_upgrade_rollback_isolated() {
     vless_test_config() { :; }
     local component rc
-    for component in hy2 vless anytls shadowtls snell; do
+    for component in hy2 vless shadowtls snell; do
         setup_upgrade_fixture "rollback-$component"
         cp "$STATE_FILE" "$UPGRADE_ROOT/original"
         set +e
@@ -1109,8 +1089,8 @@ test_failed_rollback_preserves_backup() {
         rc=0
         (
             trap 'cleanup_tmpfiles_from 0' EXIT
-            transaction_begin anytls || exit 91
-            fault_after_change() { printf new > "$(pbin anytls)"; return 23; }
+            transaction_begin vless || exit 91
+            fault_after_change() { printf new > "$(pbin vless)"; return 23; }
             case "$fault" in
                 copy)
                     cp() {
@@ -1134,9 +1114,9 @@ test_failed_rollback_preserves_backup() {
         cmp -s "$recovery/state" "$UPGRADE_ROOT/original"
         [ -z "$(find "$UPGRADE_ROOT" -name '*.pd-restore-*')" ]
         if [ "$fault" = copy ] || [ "$fault" = manifest ]; then
-            [ "$(cat "$(pbin anytls)")" = new ]
+            [ "$(cat "$(pbin vless)")" = new ]
         else
-            [ "$(cat "$(pbin anytls)")" = old ]
+            [ "$(cat "$(pbin vless)")" = old ]
         fi
     done
 }
@@ -1147,11 +1127,11 @@ test_recovery_cleanup_and_stopped_service() {
         echo "$*" >> "$UPGRADE_LOG"
         case "$1" in is-active|is-enabled) return 1 ;; esac
     }
-    transaction_begin anytls
-    printf new > "$(pbin anytls)"
+    transaction_begin vless
+    printf new > "$(pbin vless)"
     transaction_rollback > "$UPGRADE_ROOT/result" 2>&1
     cleanup_tmpfiles_from 0
-    [ "$(cat "$(pbin anytls)")" = old ]
+    [ "$(cat "$(pbin vless)")" = old ]
     if grep -Eq '^(start|verify) ' "$UPGRADE_LOG"; then return 1; fi
     [ -z "$(find "$UPGRADE_ROOT" \( -name '.recovery-*' -o -name '*.pd-restore-*' \))" ]
 }
@@ -1459,7 +1439,7 @@ test_snell_direct_rollback() {
             [ "$rc" -ne 0 ]
             grep -Fq '已恢复 default 模式' "$UPGRADE_ROOT/result"
             [ "$(grep -Fxc 'restart snell' "$UPGRADE_LOG")" = 2 ]
-            if grep -Eq 'shadowtls|hysteria|anytls|xray' "$UPGRADE_LOG"; then return 1; fi
+            if grep -Eq 'shadowtls|hysteria|xray' "$UPGRADE_LOG"; then return 1; fi
             cmp -s "$SNELL_CONF" "$UPGRADE_ROOT/original-conf"
             cmp -s "$STATE_FILE" "$UPGRADE_ROOT/original-state"
         )
@@ -1506,8 +1486,7 @@ test_repeat_install_preserves_mode() {
     PD_OPT_SNELL_MODE=standard
     install_protocol snell >/dev/null
     install_protocol hy2 >/dev/null
-    unset PD_ANYTLS_BACKEND
-    install_protocol anytls >/dev/null
+    install_protocol vless >/dev/null
     [ ! -s "$UPGRADE_LOG" ]
     PD_SNELL_MODE=standard install_protocol snell >/dev/null
     [ "$(cat "$UPGRADE_LOG")" = disable ]
@@ -1533,13 +1512,13 @@ test_update_history_bounds_and_ownership() {
 }
 
 test_unknown_resource_protection() {
-    local guarded="$TEST_ROOT/foreign-anytls"
+    local guarded="$TEST_ROOT/foreign-vless"
     pdir() { echo "$guarded"; }
-    pbin() { echo "$guarded/anytls-server"; }
-    psvc() { echo anytls; }
+    pbin() { echo "$guarded/xray"; }
+    psvc() { echo xray; }
     mkdir -p "$guarded"
     printf foreign > "$guarded/keep"
-    if assert_install_target_available anytls >/dev/null 2>&1; then return 1; fi
+    if assert_install_target_available vless >/dev/null 2>&1; then return 1; fi
     [ "$(cat "$guarded/keep")" = foreign ]
 }
 
@@ -1548,7 +1527,7 @@ test_state_symlink_rejected() {
     printf keep > "$victim"
     ln -s "$victim" "$link"
     STATE_FILE="$link"
-    if state_set anytls status installed >/dev/null 2>&1; then return 1; fi
+    if state_set vless status installed >/dev/null 2>&1; then return 1; fi
     [ "$(cat "$victim")" = keep ]
 }
 
@@ -1588,7 +1567,7 @@ test_run_write_locked_isolates_errexit_and_releases() {
             false
             : > "$marker"
         }
-        [ "$PD_OPT_ANYTLS_SNI" = "$expected_sni" ]
+        [ "$PD_OPT_VLESS_SNI" = "$expected_sni" ]
         if run_write_locked nested_failure "$marker" "$nested_pid"; then
             return 90
         else
@@ -1629,7 +1608,7 @@ test_run_write_locked_isolates_errexit_and_releases() {
     [ "$(cat "$stderr_file")" = "stderr:input-ok" ]
     [ "$_PD_LOCK_DEPTH" -eq 0 ]
 
-    PD_OPT_ANYTLS_SNI="$expected_sni"
+    PD_OPT_VLESS_SNI="$expected_sni"
     run_write_locked locked_nested_check "$marker" "$nested_pid" "$expected_sni"
     [ "$(cat "$nested_pid")" != "$parent_pid" ]
     [ ! -e "$marker" ]
@@ -1716,26 +1695,12 @@ test_run_write_locked_reports_release_failure() {
     fd_200_is_closed
 }
 
-test_anytls_surge_output() {
-    systemctl() { [ "${1:-}" = is-active ]; }
-    service_port_family_listening() { [ "$(state_get ignored "listen_$4")" = 1 ]; }
-    local dir="$TEST_ROOT/anytls-output" output
-    pdir() { echo "$dir"; }
-    anytls_backend() { echo anytls-go; }
-    mkdir -p "$dir"; printf standard > "$dir/.padding"
-    IP=203.0.113.10; IP6=""
-    state_get() { [ "$2" != port ] || { echo 443; return; }; [ "$2" = listen_ipv4 ] && echo 1 || echo 0; }
-    output_header() { :; }; output_footer() { :; }; gen_qr() { :; }
-    output=$(anytls_output 443 secret)
-    grep -q '^Proxy = anytls, 203\.0\.113\.10, 443, password=secret$' <<< "$output"
-}
-
 test_ipv6_only_protocol_outputs() {
     systemctl() { [ "${1:-}" = is-active ]; }
     service_port_family_listening() { [ "$(state_get ignored "listen_$4")" = 1 ]; }
     local dir="$TEST_ROOT/ipv6-outputs" ipv6="2001:db8::42"
-    local snell_standard snell_shadow hy2_single hy2_hop vless anytls all_output
-    mkdir -p "$dir/snell" "$dir/hy2" "$dir/vless" "$dir/anytls" "$dir/systemd"
+    local snell_standard snell_shadow hy2_single hy2_hop vless all_output
+    mkdir -p "$dir/snell" "$dir/hy2" "$dir/vless" "$dir/systemd"
     vless_check_profile() { :; }
     printf '{}' > "$dir/vless/config.json"
     printf public-key > "$dir/vless/.pubkey"
@@ -1743,10 +1708,8 @@ test_ipv6_only_protocol_outputs() {
     printf 'addons.mozilla.org:443' > "$dir/vless/.dest"
     printf tcp > "$dir/vless/.transport"
     printf chrome > "$dir/vless/.fp"
-    printf standard > "$dir/anytls/.padding"
 
     pdir() { echo "$dir/$1"; }
-    anytls_backend() { echo anytls-go; }
     output_header() { :; }
     output_footer() { :; }
     gen_qr() { printf 'QR: %s\n' "$1"; }
@@ -1777,10 +1740,9 @@ test_ipv6_only_protocol_outputs() {
     TEST_HY2_HOP=3
     hy2_hop=$(hy2_output 9443 hy2-secret)
     vless=$(vless_output 10443 00000000-0000-0000-0000-000000000001)
-    anytls=$(anytls_output 11443 anytls-secret)
 
-    all_output=$(printf '%s\n%s\n%s\n%s\n%s\n%s\n' \
-        "$snell_standard" "$snell_shadow" "$hy2_single" "$hy2_hop" "$vless" "$anytls")
+    all_output=$(printf '%s\n%s\n%s\n%s\n%s\n' \
+        "$snell_standard" "$snell_shadow" "$hy2_single" "$hy2_hop" "$vless")
 
     ! grep -Eq '@:[0-9]' <<< "$all_output"
     ! grep -Eq ',[[:space:]]*,[[:space:]]*[0-9]' <<< "$all_output"
@@ -1794,30 +1756,23 @@ test_ipv6_only_protocol_outputs() {
     grep -Fq "QR: hysteria2://hy2-secret@[$ipv6]:9443-9445?" <<< "$hy2_hop"
     grep -Fq "QR: vless://00000000-0000-0000-0000-000000000001@[$ipv6]:10443?" <<< "$vless"
     grep -Fq "vless://00000000-0000-0000-0000-000000000001@[$ipv6]:10443?" <<< "$vless"
-    grep -Fq "Proxy = anytls, $ipv6, 11443, password=anytls-secret" <<< "$anytls"
-    grep -Fq "QR: anytls://anytls-secret@[$ipv6]:11443" <<< "$anytls"
-    grep -Fq "anytls://anytls-secret@[$ipv6]:11443" <<< "$anytls"
 }
 
 test_dual_stack_output_is_not_duplicated() {
     systemctl() { [ "${1:-}" = is-active ]; }
     service_port_family_listening() { [ "$(state_get ignored "listen_$4")" = 1 ]; }
-    local dir="$TEST_ROOT/dual-output" output
-    mkdir -p "$dir"
-    printf standard > "$dir/.padding"
-    pdir() { echo "$dir"; }
-    anytls_backend() { echo anytls-go; }
+    local output
     state_get() {
         case "$2" in
             port) echo 443 ;; listen_ipv4|listen_ipv6) echo 1 ;; *) echo 0 ;; esac
     }
-    output_header() { :; }; output_footer() { :; }; gen_qr() { :; }
+    output_header() { :; }; output_footer() { :; }; gen_qr() { echo "$1"; }
     PUBLIC_HOST=""; IP=203.0.113.10; IP6=2001:db8::10
-    output=$(anytls_output 443 secret)
-    [ "$(grep -c '^Proxy = anytls, 203\.0\.113\.10, 443' <<< "$output")" -eq 1 ]
-    [ "$(grep -c '^Proxy-IPv6 = anytls, 2001:db8::10, 443' <<< "$output")" -eq 1 ]
-    [ "$(grep -c '^anytls://secret@203\.0\.113\.10:443' <<< "$output")" -eq 1 ]
-    [ "$(grep -c '^anytls://secret@\[2001:db8::10\]:443' <<< "$output")" -eq 1 ]
+    output=$(hy2_output 443 fixture)
+    [ "$(grep -c '^Proxy = hysteria2, 203\.0\.113\.10, 443' <<< "$output")" -eq 1 ]
+    [ "$(grep -c '^Proxy-IPv6 = hysteria2, 2001:db8::10, 443' <<< "$output")" -eq 1 ]
+    [ "$(grep -c '^hysteria2://fixture@203\.0\.113\.10:443' <<< "$output")" -eq 1 ]
+    [ "$(grep -c '^hysteria2://fixture@\[2001:db8::10\]:443' <<< "$output")" -eq 1 ]
 }
 
 test_uninstall_failure_exit_is_preserved() {
@@ -1846,7 +1801,7 @@ test_uninstall_failure_exit_is_preserved() {
     ' "$TEST_SCRIPT" > "$script"
     chmod +x "$script"
     set +e
-    output=$(PD_TEST_MODE=0 "$script" --uninstall anytls 2>&1)
+    output=$(PD_TEST_MODE=0 "$script" --uninstall vless 2>&1)
     rc=$?
     set -e
     [ "$rc" -eq 23 ]
@@ -1874,7 +1829,7 @@ test_ip_https_consensus_and_overrides() {
 
 test_hostname_single_stack_detection() {
     local family calls="$TEST_ROOT/host-probes"
-    unset PD_PUBLIC_IPV4 PD_PUBLIC_IPV6 PD_PUBLIC_HOST PD_ANYTLS_DOMAIN
+    unset PD_PUBLIC_IPV4 PD_PUBLIC_IPV6 PD_PUBLIC_HOST
     systemctl() { return 0; }
     state_get() { echo 443; }
     service_port_family_listening() { [ "$family" = dual ] || [ "$4" = "$family" ]; }
@@ -1889,11 +1844,11 @@ test_hostname_single_stack_detection() {
     output_hosts snell
     [ "$(cat "$calls")" = 4 ]
     family=ipv6
-    PD_ANYTLS_DOMAIN=node.example.com PD_ANYTLS_BACKEND=sing-box get_ip
-    output_hosts anytls
+    PD_PUBLIC_HOST=node.example.com get_ip
+    output_hosts vless
     [ -z "$OUTPUT_HOST4" ] && [ "$OUTPUT_HOST6" = '[2001:db8::5]' ] || return 1
     family=dual
-    output_hosts anytls
+    output_hosts vless
     [ "$OUTPUT_HOST4" = node.example.com ]
     [ "$(cat "$calls")" = $'4\n6' ]
 }
@@ -1925,13 +1880,13 @@ test_export_preserves_previous_on_failure() {
 test_no_unknown_endpoint_output() {
     IP=""; IP6=""; PUBLIC_HOST=""
     state_get() { echo 1; }
-    if output_hosts anytls >/dev/null 2>&1; then return 1; fi
+    if output_hosts vless >/dev/null 2>&1; then return 1; fi
 }
 
 test_cli_arity_is_exit_2() {
     local rc output
     set +e
-    output=$(PD_TEST_MODE=0 "$TEST_SCRIPT" --install anytls extra 2>&1)
+    output=$(PD_TEST_MODE=0 "$TEST_SCRIPT" --install vless extra 2>&1)
     rc=$?
     set -e
     [ "$rc" -eq 2 ]
@@ -2021,7 +1976,7 @@ test_xray_socket_evidence() {
     detail="$row ino:123 sk:45 v6only:0"
     [ "$(service_port_family_probe 443 tcp xray ipv4)" = 1 ]
     [ "$(service_port_family_probe 443 tcp xray ipv6)" = 1 ]
-    if service_port_family_probe 443 tcp anytls ipv4 >/dev/null; then return 1; fi
+    if service_port_family_probe 443 tcp snell ipv4 >/dev/null; then return 1; fi
     detail="${row/\*:443/[::]:443} v6only:1"
     [ "$(service_port_family_probe 443 tcp xray ipv4)" = 0 ]
     for detail in "$row" unavailable "${row/4242/42421} v6only:0" "${row/:443/:1443} v6only:0" \
@@ -2037,7 +1992,7 @@ test_verified_families_are_recorded_and_enforced() {
     service_port_family_probe() { echo 1; }
     state_set() { printf '%s=%s\n' "$2" "$3" >> "$recorded"; }
     PD_EFFECTIVE_LISTEN_FAMILY=dual
-    verify_and_record_listen_families anytls 443 tcp anytls || return 1
+    verify_and_record_listen_families vless 443 tcp xray || return 1
     grep -q '^listen_ipv4=1$' "$recorded" || { sed -n '1,20p' "$recorded" >&2; return 1; }
     grep -q '^listen_ipv6=1$' "$recorded" || { sed -n '1,20p' "$recorded" >&2; return 1; }
     return 0
@@ -2063,7 +2018,7 @@ test_doctor_checks_each_owned_iptables_family() {
     ip6tables() { return "$TEST_IP6_RC"; }
     doctor_add() { status="$2"; message="$3"; }
 
-    doctor_firewall anytls
+    doctor_firewall vless
     [ "$status" = fail ]
     grep -q 'iptables6' <<< "$message"
 
@@ -2071,25 +2026,25 @@ test_doctor_checks_each_owned_iptables_family() {
     TEST_IP4_RC=0
     TEST_IP6_RC=1
     status=""; message=""
-    doctor_firewall anytls
+    doctor_firewall vless
     [ "$status" = ok ]
 
     TEST_OWNED=""
     TEST_IP4_RC=0
     status=""; message=""
-    doctor_firewall anytls
+    doctor_firewall vless
     [ "$status" = ok ]
     grep -q 'legacy-ipv4' <<< "$message"
 }
 
 test_doctor_confirmed_family_drift_fails_json() {
     local dir="$TEST_ROOT/doctor-drift" output rc
-    local ALL_PROTOS=anytls
+    local ALL_PROTOS=vless
     TEST_DOCTOR_DIR="$dir"
     mkdir -p "$dir" "$SYSTEMD_DIR"
-    printf '#!/bin/sh\n' > "$dir/anytls-server"
-    chmod +x "$dir/anytls-server"
-    printf '[Unit]\nDescription=PD-proxy: AnyTLS\n' > "$SYSTEMD_DIR/anytls.service"
+    printf '#!/bin/sh\n' > "$dir/xray"
+    chmod +x "$dir/xray"
+    printf '[Unit]\nDescription=PD-proxy: VLESS\n' > "$SYSTEMD_DIR/xray.service"
 
     id() { [ "${1:-}" = -u ] && echo 0 || return 1; }
     uname() { [ "${1:-}" = -m ] && echo x86_64 || command uname "$@"; }
@@ -2102,7 +2057,7 @@ test_doctor_confirmed_family_drift_fails_json() {
             *) return 1 ;;
         esac
     }
-    state_installed() { [ "$1" = anytls ]; }
+    state_installed() { [ "$1" = vless ]; }
     state_get() {
         case "$2" in
             port) echo 443 ;;
@@ -2110,20 +2065,21 @@ test_doctor_confirmed_family_drift_fails_json() {
             listen_ipv6) echo 1 ;;
         esac
     }
-    pkey() { echo anytls; }
-    psvc() { echo anytls; }
+    pkey() { echo vless; }
+    psvc() { echo xray; }
     pdir() { echo "$TEST_DOCTOR_DIR"; }
-    pbin() { echo "$TEST_DOCTOR_DIR/anytls-server"; }
+    pbin() { echo "$TEST_DOCTOR_DIR/xray"; }
+    doctor_protocol_extra() { :; }
     unit_is_pd_owned() { return 0; }
     service_port_listening() { return 0; }
     ss() {
         case " $* " in
-            *' -4 '*) printf '%s\n' 'LISTEN 0 128 0.0.0.0:443 0.0.0.0:* users:(("anytls",pid=4242,fd=3))' ;;
+            *' -4 '*) printf '%s\n' 'LISTEN 0 128 0.0.0.0:443 0.0.0.0:* users:(("xray",pid=4242,fd=3))' ;;
             *' -6 '*) : ;;
             *) return 1 ;;
         esac
     }
-    doctor_firewall() { doctor_add anytls.firewall warn "mock firewall"; }
+    doctor_firewall() { doctor_add vless.firewall warn "mock firewall"; }
     get_ip() { IP=203.0.113.1; IP6=""; PUBLIC_HOST=""; }
 
     set +e
@@ -2132,7 +2088,7 @@ test_doctor_confirmed_family_drift_fails_json() {
     set -e
     [ "$rc" -ne 0 ]
     grep -q '"ok":false' <<< "$output"
-    grep -q '"id":"anytls.family","status":"fail"' <<< "$output"
+    grep -q '"id":"vless.family","status":"fail"' <<< "$output"
 }
 
 test_doctor_ipv6_wildcard_ipv4_is_unknown() {
@@ -2140,9 +2096,9 @@ test_doctor_ipv6_wildcard_ipv4_is_unknown() {
     local bindonly_read="$TEST_ROOT/doctor-wildcard-bindonly-read"
     TEST_DOCTOR_DIR="$dir"
     mkdir -p "$dir" "$SYSTEMD_DIR"
-    printf '#!/bin/sh\n' > "$dir/anytls-server"
-    chmod +x "$dir/anytls-server"
-    printf '[Unit]\nDescription=PD-proxy: AnyTLS\n' > "$SYSTEMD_DIR/anytls.service"
+    printf '#!/bin/sh\n' > "$dir/xray"
+    chmod +x "$dir/xray"
+    printf '[Unit]\nDescription=PD-proxy: VLESS\n' > "$SYSTEMD_DIR/xray.service"
 
     id() { [ "${1:-}" = -u ] && echo 0 || return 1; }
     systemctl() {
@@ -2159,29 +2115,30 @@ test_doctor_ipv6_wildcard_ipv4_is_unknown() {
             listen_ipv4|listen_ipv6) echo 1 ;;
         esac
     }
-    pkey() { echo anytls; }
-    psvc() { echo anytls; }
+    pkey() { echo vless; }
+    psvc() { echo xray; }
     pdir() { echo "$TEST_DOCTOR_DIR"; }
-    pbin() { echo "$TEST_DOCTOR_DIR/anytls-server"; }
+    pbin() { echo "$TEST_DOCTOR_DIR/xray"; }
+    doctor_protocol_extra() { :; }
     unit_is_pd_owned() { return 0; }
     service_port_listening() { return 0; }
     ss() {
         case " $* " in
             *' -4 '*) : ;;
-            *' -6 '*) printf '%s\n' 'LISTEN 0 128 [::]:443 [::]:* users:(("anytls",pid=4242,fd=3))' ;;
+            *' -6 '*) printf '%s\n' 'LISTEN 0 128 [::]:443 [::]:* users:(("xray",pid=4242,fd=3))' ;;
             *) return 1 ;;
         esac
     }
     bindv6only_confirmed_value() { : > "$bindonly_read"; echo 1; }
     doctor_firewall() { :; }
     doctor_add() {
-        if [ "$1" = anytls.family ]; then
+        if [ "$1" = vless.family ]; then
             family_status=$2
             family_message=$3
         fi
     }
 
-    doctor_protocol anytls
+    doctor_protocol vless
     [ "$family_status" = warn ]
     grep -q '无法可靠确认' <<< "$family_message"
     [ ! -e "$bindonly_read" ]
@@ -2191,9 +2148,9 @@ test_doctor_unconfirmed_family_probe_warns() {
     local dir="$TEST_ROOT/doctor-unconfirmed" family_status="" family_message=""
     TEST_DOCTOR_DIR="$dir"
     mkdir -p "$dir" "$SYSTEMD_DIR"
-    printf '#!/bin/sh\n' > "$dir/anytls-server"
-    chmod +x "$dir/anytls-server"
-    printf '[Unit]\nDescription=PD-proxy: AnyTLS\n' > "$SYSTEMD_DIR/anytls.service"
+    printf '#!/bin/sh\n' > "$dir/xray"
+    chmod +x "$dir/xray"
+    printf '[Unit]\nDescription=PD-proxy: VLESS\n' > "$SYSTEMD_DIR/xray.service"
 
     id() { [ "${1:-}" = -u ] && echo 0 || return 1; }
     systemctl() { [ "${1:-}" = is-active ]; }
@@ -2205,22 +2162,23 @@ test_doctor_unconfirmed_family_probe_warns() {
             listen_ipv6) echo 0 ;;
         esac
     }
-    pkey() { echo anytls; }
-    psvc() { echo anytls; }
+    pkey() { echo vless; }
+    psvc() { echo xray; }
     pdir() { echo "$TEST_DOCTOR_DIR"; }
-    pbin() { echo "$TEST_DOCTOR_DIR/anytls-server"; }
+    pbin() { echo "$TEST_DOCTOR_DIR/xray"; }
+    doctor_protocol_extra() { :; }
     unit_is_pd_owned() { return 0; }
     service_port_listening() { return 0; }
     service_port_family_probe() { return 2; }
     doctor_firewall() { :; }
     doctor_add() {
-        if [ "$1" = anytls.family ]; then
+        if [ "$1" = vless.family ]; then
             family_status=$2
             family_message=$3
         fi
     }
 
-    doctor_protocol anytls
+    doctor_protocol vless
     [ "$family_status" = warn ]
     grep -q '无法可靠确认' <<< "$family_message"
 }
@@ -2279,7 +2237,7 @@ test_start_service_failure_paths() {
     printf '[Unit]\nDescription=PD-proxy: ShadowTLS\n' > "$SYSTEMD_DIR/shadowtls-snell.service"
     pkey() { echo "$1"; }
     psvc() { [ "$1" = hy2 ] && echo hysteria2 || echo "$1"; }
-    pname() { case "$1" in snell) echo Snell ;; hy2) echo Hysteria2 ;; *) echo AnyTLS ;; esac; }
+    pname() { case "$1" in snell) echo Snell ;; hy2) echo Hysteria2 ;; *) echo VLESS ;; esac; }
     pdir() { echo "$TEST_ROOT/$1"; }
     state_installed() { return 0; }
     state_get() {
@@ -2317,10 +2275,10 @@ test_start_service_failure_paths() {
     assert_start_failure snell 'Snell 已启动'
     grep -q '^stack 443 53000$' "$calls"
     : > "$calls"; TEST_STACK_FAIL=0; TEST_PORT_FAIL=1
-    assert_start_failure anytls 'AnyTLS 已启动'
-    grep -q '^port 30000 anytls tcp$' "$calls"
+    assert_start_failure vless 'VLESS 已启动'
+    grep -q '^port 30000 vless tcp$' "$calls"
     : > "$calls"; TEST_PORT_FAIL=0; TEST_FAMILY_FAIL=1
-    assert_start_failure anytls 'AnyTLS 已启动'
+    assert_start_failure vless 'VLESS 已启动'
     grep -q '^family$' "$calls"
 }
 
@@ -2331,7 +2289,7 @@ test_restart_service_failure_paths() {
     printf '[Unit]\nDescription=PD-proxy: ShadowTLS\n' > "$SYSTEMD_DIR/shadowtls-snell.service"
     pkey() { echo "$1"; }
     psvc() { [ "$1" = hy2 ] && echo hysteria2 || echo "$1"; }
-    pname() { case "$1" in snell) echo Snell ;; hy2) echo Hysteria2 ;; *) echo AnyTLS ;; esac; }
+    pname() { case "$1" in snell) echo Snell ;; hy2) echo Hysteria2 ;; *) echo VLESS ;; esac; }
     pdir() { echo "$TEST_ROOT/$1"; }
     state_installed() { return 0; }
     state_get() {
@@ -2351,7 +2309,6 @@ test_restart_service_failure_paths() {
     verify_and_record_listen_families() { printf 'family\n' >> "$calls"; [ "$TEST_FAMILY_FAIL" -eq 0 ]; }
     repair_snell_ipv6() { : > "$repair"; }
     repair_vless_ipv6() { : > "$repair"; }
-    repair_anytls_ipv6() { : > "$repair"; }
     assert_restart_failure() {
         local proto="$1" success="$2"
         set +e
@@ -2372,7 +2329,7 @@ test_restart_service_failure_paths() {
     assert_restart_failure snell 'Snell 已重启'
     grep -q '^stack 443 53000$' "$calls"
     : > "$calls"; TEST_STACK_FAIL=0; TEST_FAMILY_FAIL=1
-    assert_restart_failure anytls 'AnyTLS 已重启'
+    assert_restart_failure vless 'VLESS 已重启'
     grep -q '^family$' "$calls"
     [ ! -e "$repair" ]
 }
@@ -2473,30 +2430,17 @@ test_sensitive_units_are_mode_600_and_sandboxed() {
     local unit
     SYSTEMD_DIR="$TEST_ROOT/secret-systemd"
     mkdir -p "$SYSTEMD_DIR"
-    # Keep this unit test isolated from any real /opt/anytls metadata on the host.
-    anytls_backend() { printf '%s
-' "$PD_OPT_ANYTLS_BACKEND"; }
-
-    # legacy anytls-go keeps DynamicUser because it only needs argv/config data.
-    PD_OPT_ANYTLS_BACKEND=anytls-go
-    write_systemd anytls /opt/anytls/anytls-server '-l 0.0.0.0:443 -p secret'
-    unit="$SYSTEMD_DIR/anytls.service"
+    PD_LISTEN_HOST=0.0.0.0
+    write_shadowtls_unit 443 53000 example.com:443 fixture --v3 /opt/shadowtls/shadow-tls
+    unit="$SYSTEMD_DIR/shadowtls-snell.service"
     [ "$(stat -f%Lp "$unit" 2>/dev/null || stat -c%a "$unit")" = 600 ]
     grep -q '^DynamicUser=yes$' "$unit"
     grep -q '^ProtectSystem=strict$' "$unit"
-    grep -q '^RestrictAddressFamilies=AF_INET AF_INET6$' "$unit"
-
-    # sing-box stable mode must read certificate/key paths (e.g. LetsEncrypt),
-    # so it intentionally stays root but remains sandboxed and capability-bounded.
-    rm -f "$unit"
-    PD_OPT_ANYTLS_BACKEND=sing-box
-    write_systemd anytls /opt/anytls/sing-box 'run -c /opt/anytls/config.json'
-    [ "$(stat -f%Lp "$unit" 2>/dev/null || stat -c%a "$unit")" = 600 ]
-    ! grep -q '^DynamicUser=yes$' "$unit"
-    grep -q '^ProtectSystem=strict$' "$unit"
     grep -q '^AmbientCapabilities=CAP_NET_BIND_SERVICE$' "$unit"
-    grep -q '^RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK$' "$unit"
+    write_systemd xray /opt/xray/xray 'run -c /opt/xray/config.json'
+    grep -q '^RestrictAddressFamilies=AF_INET AF_INET6$' "$SYSTEMD_DIR/xray.service"
 }
+
 test_bbr_unsupported_is_nonzero() {
     sysctl() { [ "${1:-}" = -n ] && echo cubic || return 0; }
     uname() { [ "${1:-}" = -r ] && echo 4.8.0 || command uname "$@"; }
@@ -3171,7 +3115,6 @@ test_surge_export_ipv6_format_and_uri_preservation() {
     state_get() { case "$2" in port) echo 443 ;; hop) echo "$TEST_EXPORT_HOP" ;; esac; }
     conf_value() { echo fixture; }
     yaml_value() { echo fixture; }
-    anytls_backend() { echo anytls-go; }
     snell_installed_major() { echo 6; }
     snell_current_mode() { [ "$tls" = 1 ] && echo unsafe-raw || echo default; }
     snell_shadowtls_unit_values() {
@@ -3184,7 +3127,7 @@ test_surge_export_ipv6_format_and_uri_preservation() {
         IP=""; [ "$family" != dual ] || IP=203.0.113.10
         for tls in 0 1; do
             for TEST_EXPORT_HOP in 0 3; do
-                for proto in snell hy2 anytls; do
+                for proto in snell hy2; do
                     output=$(show_config_only "$proto")
                     ! grep -Eq '^Proxy(-IPv6)? = [^,]+, \[' <<< "$output"
                     grep -Eq '^Proxy(-IPv6)? = [^,]+, 2001:db8::42, 443,' <<< "$output"
@@ -3200,9 +3143,9 @@ test_surge_export_ipv6_format_and_uri_preservation() {
                             output=$(snell_output 443 fixture)
                             grep -Eq '^Proxy(-IPv6)? = snell, 2001:db8::42, 443,' <<< "$output"
                             ! grep -Eq '^Proxy(-IPv6)? = snell, \[' <<< "$output" ;;
-                        hy2|anytls)
+                        hy2)
                             grep -Fq '@[2001:db8::42]:443' <<< "$output"
-                            if [ "$proto" = hy2 ] && [ "$TEST_EXPORT_HOP" = 3 ]; then
+                            if [ "$TEST_EXPORT_HOP" = 3 ]; then
                                 grep -Fq '@[2001:db8::42]:443-445?' <<< "$output"
                             fi ;;
                     esac
@@ -3265,9 +3208,8 @@ test_menu_pause_does_not_consume_redirected_input() {
 
 test_home_displays_independent_service_states() {
     local output
-    ALL_PROTOS='snell hy2 anytls'
     pkey() { echo "$1"; }; pname() { echo "$1"; }; psvc() { echo "$1"; }
-    state_installed() { [ "$1" != anytls ]; }
+    state_installed() { [ "$1" != vless ]; }
     state_get() { case "$2" in port) echo 443 ;; version) echo v6.0.0 ;; esac; }
     snell_current_mode() { echo unshaped; }
     systemctl() {
@@ -3280,17 +3222,16 @@ test_home_displays_independent_service_states() {
     grep -Fq '模式 unshaped（加密、无流量整形）' <<< "$output"
     grep -q 'ShadowTLS: 异常' <<< "$output"
     grep -q 'hy2  已停止' <<< "$output"
-    grep -q 'anytls  未安装' <<< "$output"
+    grep -q 'vless  未安装' <<< "$output"
     grep -q '管理脚本 v' <<< "$output"
     ! grep -Eq 'ONLINE|OFFLINE|[╔║◆]' <<< "$output"
 }
 
 test_panel_layouts() {
     local output COLUMNS=80 ARCH=arm64 OS_PRETTY='Debian GNU/Linux 12 (bookworm)' MEM_AVAIL=1024
-    ALL_PROTOS='snell hy2 anytls'
     pkey() { echo "$1"; }; psvc() { echo "$1"; }
-    pname() { case "$1" in snell) echo Snell ;; hy2) echo Hysteria2 ;; anytls) echo AnyTLS ;; esac; }
-    state_installed() { [ "$1" != anytls ]; }
+    pname() { case "$1" in snell) echo Snell ;; hy2) echo Hysteria2 ;; vless) echo VLESS ;; esac; }
+    state_installed() { [ "$1" != vless ]; }
     state_get() { case "$2" in port) echo 443 ;; version) echo v6.0.0 ;; esac; }
     snell_current_mode() { echo unsafe-raw; }
     systemctl() {
@@ -3314,7 +3255,7 @@ test_panel_layouts() {
     grep -Fxq '    unsafe-raw 未加密' <<< "$output"
     grep -Fxq '    ShadowTLS 异常' <<< "$output"
     grep -Eq 'Hysteria2 +已停止' <<< "$output"
-    grep -Eq 'AnyTLS +未安装' <<< "$output"
+    grep -Eq 'VLESS +未安装' <<< "$output"
 }
 
 test_panel_width_and_alignment() {
@@ -3400,28 +3341,6 @@ test_shadowtls_custom_sni_and_preserved_defaults() {
     [ "$PD_OPT_SNELL_TLS_PASS" = fixture ]
 }
 
-test_anytls_domain_cannot_replace_verified_numeric_host() {
-    local dir="$TEST_ROOT/anytls-stable-export" output
-    mkdir -p "$dir"
-    printf fixture > "$dir/.password"
-    printf node.example.com > "$dir/.domain"
-    printf node.example.com > "$dir/.sni"
-    pdir() { echo "$dir"; }; pkey() { echo anytls; }
-    state_installed() { return 0; }
-    state_get() { [ "$2" = port ] && echo 443; }
-    anytls_backend() { echo sing-box; }
-    select_output_hosts() { OUTPUT_HOST4='[2001:db8::42]'; OUTPUT_HOST6=''; }
-    output_header() { :; }; output_footer() { :; }; gen_qr() { :; }
-    output=$(anytls_output 443 fixture)
-    grep -Fq 'Proxy = anytls, 2001:db8::42, 443,' <<< "$output"
-    grep -Fq 'sni=node.example.com' <<< "$output"
-    grep -Fq 'anytls://fixture@[2001:db8::42]:443?' <<< "$output"
-    output=$(show_config_only anytls)
-    grep -Fq 'Proxy = anytls, 2001:db8::42, 443,' <<< "$output"
-    grep -Fq 'sni=node.example.com' <<< "$output"
-    grep -Fq 'anytls://fixture@[2001:db8::42]:443?' <<< "$output"
-}
-
 test_forward_return_keeps_main_menu_alive() {
     local marker="$TEST_ROOT/main-menu-update"
     show_status() { :; }
@@ -3433,12 +3352,82 @@ test_forward_return_keeps_main_menu_alive() {
     [ "$(cat "$marker")" = center ]
 }
 
+test_protocol_menu_scope() {
+    local output
+    [ "$ALL_PROTOS" = "snell hy2 vless" ]
+    [ "${UPDATE_COMPONENTS[*]}" = "manager snell shadowtls hy2 vless" ]
+    if resolve_proto anytls >/dev/null; then return 1; fi
+    if declare -F anytls_get_version >/dev/null; then return 1; fi
+    pkey() { echo "$1"; }; pname() { echo "$1"; }
+    state_installed() { [ "$1" = snell ]; }
+    snell_installed_major() { echo 6; }
+    menu_vless_config() { echo chosen-vless; }
+    output=$(menu_install <<< $'4\n3')
+    [[ "$output" == *无效选择* && "$output" == *chosen-vless* ]]
+    if grep -Eiq 'anytls|sing-box' <<< "$output"; then return 1; fi
+    state_installed() { [ "$1" = vless ]; }
+    menu_protocol_manage_generic() { echo "manage-$1"; }
+    output=$(menu_manage <<< $'4\n3')
+    [[ "$output" == *无效选择* && "$output" == *manage-vless* ]]
+    if grep -Eiq 'anytls|sing-box' <<< "$output"; then return 1; fi
+}
+
+test_previous_install_preserved_on_update() {
+    setup_manager_update previous-install
+    mkdir -p "$BASE_DIR"
+    manager_mock_version 4.2.8
+    cp "$manager_mock_file" "$BASE_DIR/install.sh"
+    manager_mock_version "$VERSION"
+    local legacy='anytls status=installed port=10443 fw_backend=ufw fw_owned=ufw fw_spec=10443 fw_proto=tcp'
+    echo "$legacy" > "$STATE_FILE"
+    PD_UPDATE=1 self_install >/dev/null
+    [ "$(script_file_version "$INSTALLED_BIN")" = "$VERSION" ]
+    [ "$(cat "$STATE_FILE")" = "$legacy" ]
+    [ ! -e "$BASE_DIR/service-called" ]
+    state_set vless port 11443
+    grep -Fxq "$legacy" "$STATE_FILE"
+    state_port_range_conflict 10440 10445 vless
+    [ "$(get_all_ports)" = 10443 ]
+    pkey() { echo "$1"; }; pname() { echo "$1"; }
+    detect_os() { :; }; detect_arch() { :; }; get_ip() { :; }
+    show_config_only() { echo "$1" > "$BASE_DIR/unexpected"; return 1; }
+    run_export >/dev/null
+    [ ! -e "$BASE_DIR/unexpected" ]
+    if grep -qi anytls "$BASE_DIR/export.conf"; then return 1; fi
+}
+
+test_remove_all_respects_retired_resources() {
+    local BASE_DIR="$TEST_ROOT/remove-legacy" trace="$TEST_ROOT/remove-trace"
+    local STATE_FILE="$BASE_DIR/state" original
+    mkdir -p "$BASE_DIR"
+    original=$'forward status=installed\nanytls port=10443 status=installed\nsnell status=installed'
+    echo "$original" > "$STATE_FILE"
+    forward_remove_all() { echo reached >> "$trace"; return 1; }
+    if remove_all --yes >/dev/null 2>&1; then return 1; fi
+    [ ! -e "$trace" ]
+    [ "$(cat "$STATE_FILE")" = "$original" ]
+    echo $'forward status=installed\nvless status=installed\nanytls status=uninstalled' > "$STATE_FILE"
+    if remove_all --yes >/dev/null 2>&1; then return 1; fi
+    [ "$(cat "$trace")" = reached ]
+}
+
+test_retired_domain_does_not_affect_other_nodes() {
+    unset PD_PUBLIC_HOST
+    PD_PUBLIC_IPV4=192.0.2.42 PD_PUBLIC_IPV6=2001:db8::42
+    PD_ANYTLS_DOMAIN=old.example PD_ANYTLS_BACKEND=sing-box get_ip
+    [ -z "$PUBLIC_HOST" ] && [ "$IP" = 192.0.2.42 ] && [ "$IP6" = 2001:db8::42 ]
+}
+
+run_test "only supported protocols are offered by the menus and update center" test_protocol_menu_scope
+run_test "manager update preserves retired service state and port ownership" test_previous_install_preserved_on_update
+run_test "remove-all checks retired services before changing managed resources" test_remove_all_respects_retired_resources
+run_test "legacy domain settings cannot replace another protocol's public host" test_retired_domain_does_not_affect_other_nodes
 run_test "rollback respects a previously stopped ShadowTLS frontend" test_rollback_respects_stopped_frontend
 run_test "address detection failures are not reported as missing credentials" test_config_address_failure_message
 run_test "failed recovery retains private backups after worker cleanup" test_failed_rollback_preserves_backup
 run_test "successful recovery cleans snapshots and respects stopped services" test_recovery_cleanup_and_stopped_service
 run_test "GitHub release checks reject interrupted, malformed and ambiguous tags" test_github_release_queries
-run_test "release errors have actionable hints and pinned versions are validated" test_release_query_hints_and_pin
+run_test "release errors have actionable hints" test_release_query_hints
 run_test "single-stack hostnames probe only the confirmed family and preserve dual-stack output" test_hostname_single_stack_detection
 run_test "IPv6 boundary colons and interrupted IP lookups are rejected" test_invalid_ipv6_edges
 run_test "failed configuration output preserves the previous export" test_export_preserves_previous_on_failure
@@ -3456,7 +3445,6 @@ run_test "Snell direct switching refuses stale, unsafe, ambiguous and ShadowTLS 
 run_test "Snell direct switching rolls back restart, IPv6 and state failures in isolation" test_snell_direct_rollback
 run_test "Snell direct switching leaves stopped nodes alone and reports unsuccessful recovery" test_snell_direct_stopped_and_failed_restore
 run_test "Snell direct menu respects return, EOF, unchanged mode and explicit confirmation" test_snell_direct_menu
-run_test "AnyTLS stable output keeps the confirmed address and independent TLS SNI" test_anytls_domain_cannot_replace_verified_numeric_host
 run_test "installation wizard cancellation/EOF never starts a write" test_install_wizard_cancel_never_starts_write
 run_test "forward wizard retries only invalid fields and retains earlier input" test_forward_wizard_preserves_prior_fields
 run_test "menu rejects invalid choices and handles defaults, cancellation and EOF" test_menu_invalid_input_and_cancellation
@@ -3506,7 +3494,7 @@ run_test "update center reads all versions and isolates unavailable sources" tes
 run_test "menu requires confirmation and forwards only the selected offer" test_update_menu_confirmation
 run_test "real update CLI and fresh write worker dispatch only the selected component" test_update_cli_entry_points
 run_test "unchanged, older, failed and stale offers never stop services" test_upgrade_unchanged_or_changed_offer
-run_test "HY2, Xray and AnyTLS upgrades never touch Snell or ShadowTLS" test_upgrade_protocol_isolation
+run_test "HY2 and Xray upgrades never touch Snell or ShadowTLS" test_upgrade_protocol_isolation
 run_test "verification failure restores each component without unrelated restarts" test_upgrade_rollback_isolated
 run_test "Snell and ShadowTLS upgrade their binaries independently" test_shadowtls_upgrades_independently
 run_test "ShadowTLS refuses mismatched units and stopped Snell, and reuses installed binary" test_shadowtls_preflight_and_reconfigure
@@ -3518,7 +3506,6 @@ run_test "write lock rejects symlink paths" test_lock_symlink_rejected
 run_test "write lock isolates errexit and preserves caller state" test_run_write_locked_isolates_errexit_and_releases
 run_test "write lock captures scoped temp cleanup before EXIT" test_run_write_locked_captures_tmp_cleanup_start
 run_test "write lock reports release failure after a successful operation" test_run_write_locked_reports_release_failure
-run_test "AnyTLS emits Surge Proxy = anytls" test_anytls_surge_output
 run_test "HY2 Surge port hopping uses the official parameter" test_hy2_surge_port_hopping_uses_official_parameter
 run_test "HY2 config/export uses the official port hopping parameter" test_hy2_config_export_uses_official_port_hopping
 run_test "port forwarding stack lifecycle" test_forward_stack_lifecycle

@@ -1,9 +1,9 @@
 # PD-proxy
 
-> 一个 `pd` 命令，部署和管理 Snell、Hysteria2、VLESS Reality、AnyTLS 与 IPv4 / IPv6 端口转发。
+> 一个 `pd` 命令，部署和管理 Snell、Hysteria2、VLESS Reality 与 IPv4 / IPv6 端口转发。
 
 <p>
-  <kbd>v4.2.8</kbd>
+  <kbd>v4.2.9</kbd>
   <kbd>Debian / Ubuntu</kbd>
   <kbd>amd64 / arm64</kbd>
   <kbd>Surge / Shadowrocket</kbd>
@@ -32,7 +32,6 @@
 | Snell + ShadowTLS | `snell` | TCP | Surge | ShadowTLS v2 / v3，可后续启用、修改或关闭 |
 | Hysteria2 | `hy2` | UDP | Surge、Shadowrocket | 支持端口跳跃 |
 | VLESS Reality | `vless` | TCP | 支持 REALITY + Vision 的客户端 | Reality + TCP Vision |
-| AnyTLS | `anytls` | TCP | Surge、Shadowrocket | 轻量 TLS 隧道 |
 
 ## 快速开始
 
@@ -70,7 +69,6 @@ sudo pd --doctor
 sudo bash install.sh --install snell
 sudo bash install.sh --install hy2
 sudo bash install.sh --install vless
-sudo bash install.sh --install anytls
 ```
 
 首次安装时，将安装选项和 `--install <协议>` 一起使用。对已安装的协议重复执行安装命令会保留原版本和配置。显式指定 `PD_SNELL_MODE=shadowtls` 或 `standard` 可以切换现有 Snell 的 ShadowTLS 模式。
@@ -86,15 +84,34 @@ sudo env PD_SNELL_MAJOR=6 PD_SNELL_V6_MODE=unshaped \
 
 未设置 `PD_SNELL_MAJOR` 时默认安装 v5。脚本优先从 Snell 官方英文发布说明中的真实下载资产解析所选大版本最新版；无法读取时再探测下载源，最后才使用上次成功缓存。要求官方最新版检测失败时直接停止，可设置 `PD_STRICT_LATEST=1`；需要固定具体版本时使用 `PD_SNELL_VERSION=vX.Y.Z`。
 
-本版改动与升级注意事项见 [v4.2.8 发布说明](RELEASE_NOTES.md)。
+> **旧节点更新提示**
+> 从 v4.2.9 起，脚本不再管理 AnyTLS。更新脚本会保留原服务、配置、证书和防火墙记录。新导出文件仅包含当前支持的协议。如果仍需管理或卸载旧服务，请先使用 [v4.2.8 脚本](https://github.com/DDIPP1005/PD-proxy/blob/6bd13551ff5a4d722e38bbb488db83c53925fd85/install.sh) 处理。
+
+本版改动与升级注意事项见 [v4.2.9 发布说明](RELEASE_NOTES.md)。
 
 ## 交互界面
 
 首页按终端宽度排版。64 列及以上使用服务表格和双列快捷键，窄屏或无法获取宽度时使用单列。Snell 下方单独显示 v6 模式和 ShadowTLS 状态。服务状态只能说明本机运行情况，代理可用性仍需通过真实客户端验证。
 
-<img src="docs/panel.png" width="600" alt="PD-proxy 宽屏首页示例，包含服务概览和常用操作">
+宽屏首页示例
 
-上图按模拟节点的终端输出渲染，实际配色取决于 SSH 客户端主题。可用 `sudo env NO_COLOR=1 pd` 关闭颜色。输出到管道或文件时自动去色。
+```text
+  PD-proxy    管理脚本 v4.2.9
+
+  服务概览
+  协议              状态        端口     服务端版本
+  Snell v6          运行中      13816    v6.0.0
+    unshaped  /  ShadowTLS 运行中
+  Hysteria2         运行中      443      v2.14.1
+  VLESS Reality     未安装      –        –
+
+  常用操作
+  [1] 安装协议            [2] 管理协议
+  [3] 端口转发            [4] 诊断与系统工具
+  [5] 更新中心            [Q] 退出
+```
+
+可用 `sudo env NO_COLOR=1 pd` 关闭颜色。输出到管道或文件时自动去色。
 
 菜单支持 `B` 返回、`Q` 退出。有默认值的选项可直接回车。无效编号会重新提示，端口、域名和转发字段输错后只重填当前项，保留其他输入。交互操作结束后等待回车，再返回菜单。命令行调用不增加等待。
 
@@ -115,13 +132,12 @@ sudo env PD_SNELL_MAJOR=6 PD_SNELL_V6_MODE=unshaped \
 | ShadowTLS | `sudo pd --upgrade shadowtls` | 只替换 ShadowTLS 程序。需要 Snell 正在运行，前端连接会中断 |
 | Hysteria2 | `sudo pd --upgrade hy2` | 短暂中断 Hysteria2，重新加载已启用的跳跃规则 |
 | VLESS Reality | `sudo pd --upgrade vless` | 短暂中断 Xray |
-| AnyTLS | `sudo pd --upgrade anytls` | 短暂中断当前的 sing-box 或 anytls-go 后端 |
 
 例如，已在用 Snell v6 + ShadowTLS 时，更新菜单只需执行第一行。Snell 和 ShadowTLS 各有独立版本，可以单独升级。ShadowTLS 的程序版本与握手模式 v2/v3 分开管理。
 
 - Snell v6 允许 Beta、RC。脚本会识别发布说明和版本后缀。只有数字版本号、缺少明确发布标注时，v6 显示“发布类型待确认”。检查和升级需要能确认官方版本，或显式指定 `PD_SNELL_VERSION`。首次安装仍支持下载源探测和缓存回退。
 - Hysteria2 从 [HyNetworks/hysteria](https://github.com/HyNetworks/hysteria/releases/latest) 查询最新正式版，只接受 `app/v2.x.y` 标签。旧脚本因仓库迁移而查询失败时，将管理脚本更新到 v4.2.4 或更高版本，再执行 `sudo pd --check-update`。无需重装或重启 Hysteria2。
-- ShadowTLS、Hysteria2、Xray 和 AnyTLS 的两个后端查询 GitHub 发布信息时最多跟随三次 HTTPS 跳转。传输中断或版本标签异常会阻止该组件继续安装或升级。更新中心会提示域名解析、连接、超时、请求失败或标签格式等问题。
+- ShadowTLS、Hysteria2 和 Xray查询 GitHub 发布信息时最多跟随三次 HTTPS 跳转。传输中断或版本标签异常会阻止该组件继续安装或升级。更新中心会提示域名解析、连接、超时、请求失败或标签格式等问题。
 - 版本相同会跳过，目标更旧会拒绝降级。执行升级前先下载并校验候选程序，备份完成后切换。启动、端口或监听地址族验证失败时自动尝试回滚。生产验收仍需真实客户端握手或代理请求。
 - 历史记录位于 `/opt/pd/update-history`，只记录成功更新的 UTC 时间、组件和版本变化。安装前及旧版的历史不会补录。
 
@@ -143,7 +159,7 @@ sudo env PD_SNELL_MAJOR=6 PD_SNELL_V6_MODE=unshaped \
 | `pd --config-all` | 显示全部配置 | 建议 Root |
 | `pd --install <协议>` | 安装协议 | Root |
 | `pd --check-update` | 只检查管理脚本与已安装组件版本 | 建议 Root |
-| `pd --upgrade <组件>` | 升级 snell、shadowtls、hy2、vless 或 anytls | Root |
+| `pd --upgrade <组件>` | 升级 snell、shadowtls、hy2 或 vless | Root |
 | `pd --update` | 只更新管理脚本 | Root |
 | `pd --restart <协议>` | 重启并验证服务 | Root |
 | `pd --stop <协议>` / `pd --start <协议>` | 停止 / 启动服务 | Root |
@@ -334,7 +350,6 @@ sudo pd --bbrv3
 | `PD_VLESS_DEST=host:443` | REALITY 目标域名或 IPv4 和端口 |
 | `PD_VLESS_SNI=host` | 允许的域名，默认使用目标域名，首项用于客户端 |
 | `PD_VLESS_FP=chrome` | 客户端指纹，可选 chrome、firefox、safari、ios、randomized |
-| `PD_ANYTLS_SNI=host` | AnyTLS 客户端 SNI |
 | `PD_*_PORT=端口` | 指定对应协议端口 |
 | `PD_LISTEN_FAMILY=auto/ipv4/ipv6/dual` | 监听地址族 |
 | `PD_PUBLIC_HOST=host` | 双栈监听均确认后可使用的公网域名 |
@@ -353,8 +368,8 @@ sudo pd --bbrv3
 
 - 状态、导出和凭据文件使用受限权限与原子写入。
 - 下载限制为 HTTPS，可启用 SHA-256 严格校验。
-- AnyTLS 与 ShadowTLS 上游仍需通过 argv 传递密码；脚本通过 unit 权限和 systemd 沙箱降低暴露范围，但 root 仍可能读取。
-- `pd --remove-all` 只删除所有权能够确认的资源；用户原有、旧状态未记录或已被修改的资源会保留。
+- ShadowTLS 上游仍需通过 argv 传递密码；脚本通过 unit 权限和 systemd 沙箱降低暴露范围，但 root 仍可能读取。
+- `pd --remove-all` 只删除能够确认所有权的资源。若状态中仍有当前版本不管理的已安装协议，命令会在清理前退出。其他协议可通过 `pd --uninstall <协议>` 单独卸载。
 - XanMod 内核不会自动删除，避免误删当前启动内核。
 
 </details>
@@ -369,65 +384,7 @@ sudo pd --bbrv3
 - 使用端口转发时需要 nftables、iproute2 及对应地址族的 iptables / ip6tables 和 restore 工具
 - 安装与变更操作需要 Root
 
-主要目录：`/opt/pd/`、`/opt/pd/forward/`、`/opt/snell/`、`/opt/hysteria2/`、`/opt/xray/`、`/opt/anytls/`。
-
-
-## AnyTLS 稳定模式：sing-box 后端
-
-AnyTLS 默认后端已改为 `sing-box`，适合 Surge 长期使用；旧的 `anytls-go` 参考实现保留为 legacy/快速测试模式。
-
-### 推荐安装
-
-```bash
-sudo env \
-  PD_ANYTLS_BACKEND=sing-box \
-  PD_ANYTLS_DOMAIN=node.example.com \
-  PD_PUBLIC_HOST=node.example.com \
-  PD_ANYTLS_PORT=443 \
-  PD_ANYTLS_CERT_MODE=auto \
-  bash install.sh --install anytls
-```
-
-要求：
-
-- `node.example.com` 已经 A/AAAA 解析到当前 VPS；
-- Cloudflare 使用 DNS only，不要橙云代理；
-- `80/TCP` 可临时用于 Let's Encrypt standalone 申请证书；
-- `443/TCP` 用于 AnyTLS 服务。
-
-### 使用已有证书
-
-```bash
-sudo env \
-  PD_ANYTLS_BACKEND=sing-box \
-  PD_ANYTLS_DOMAIN=node.example.com \
-  PD_ANYTLS_CERT_MODE=existing \
-  PD_ANYTLS_CERT_PATH=/etc/letsencrypt/live/node.example.com/fullchain.pem \
-  PD_ANYTLS_KEY_PATH=/etc/letsencrypt/live/node.example.com/privkey.pem \
-  PD_ANYTLS_PORT=443 \
-  bash install.sh --install anytls
-```
-
-### 保留旧 anytls-go 模式
-
-```bash
-sudo env PD_ANYTLS_BACKEND=anytls-go bash install.sh --install anytls
-```
-
-### 新增环境变量
-
-| 变量 | 默认值 | 说明 |
-|---|---:|---|
-| `PD_ANYTLS_BACKEND` | `sing-box` | `sing-box` 稳定模式；`anytls-go` legacy 模式 |
-| `PD_ANYTLS_DOMAIN` | `PD_PUBLIC_HOST` | AnyTLS 证书域名与默认输出地址 |
-| `PD_ANYTLS_CERT_MODE` | `auto` | `auto` / `existing` / `acme` / `self-signed` |
-| `PD_ANYTLS_CERT_PATH` | 空 | 现有证书 fullchain 路径 |
-| `PD_ANYTLS_KEY_PATH` | 空 | 现有私钥路径 |
-| `PD_ANYTLS_SNI` | 域名 | Surge/客户端 SNI |
-| `PD_ANYTLS_REUSE` | `auto` | `auto` / `true` / `false` |
-| `PD_ANYTLS_PADDING` | `standard` | `standard` 默认；`none` 关闭 sing-box padding_scheme |
-| `PD_ANYTLS_SINGBOX_VERSION` | 空 | 固定 sing-box 版本，例如 `v1.13.14` |
-
+主要目录：`/opt/pd/`、`/opt/pd/forward/`、`/opt/snell/`、`/opt/hysteria2/`、`/opt/xray/`。
 
 ## 真实客户端验收
 

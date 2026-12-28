@@ -1,3 +1,11 @@
+# v4.2.9
+
+## 精简协议管理
+
+- 移除 AnyTLS 及其两个后端的安装、更新、配置、诊断和服务管理。保留 Snell v4/v5/v6、ShadowTLS、Hysteria2、VLESS Reality 和端口转发。
+- 旧节点执行 `sudo pd --update` 不会停止或卸载既有服务。若仍需管理 AnyTLS，请保留 [v4.2.8 脚本](https://github.com/DDIPP1005/PD-proxy/blob/6bd13551ff5a4d722e38bbb488db83c53925fd85/install.sh)。重新导出配置时不再包含旧协议。
+- 旧协议已登记的端口仍参与冲突检查。状态中存在当前版本不管理的已安装协议时，`--remove-all` 在清理前退出，避免丢失旧协议的防火墙归属和状态记录。
+
 # v4.2.8
 
 ## VLESS Reality

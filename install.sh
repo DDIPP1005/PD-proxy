@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ============================================================
-# PD-proxy — 多协议代理一键部署脚本 v4.2.8
-# 协议: Snell v4/v5/v6（ShadowTLS 可选）| Hysteria2 | VLESS Reality | AnyTLS
+# PD-proxy — 多协议代理一键部署脚本 v4.2.9
+# 协议: Snell v4/v5/v6（ShadowTLS 可选）| Hysteria2 | VLESS Reality
 # 仓库: https://github.com/DDIPP1005/PD-proxy
 # ============================================================
 # 架构：数据驱动 — 所有协议定义为元数据表，安装引擎统一处理
@@ -13,7 +13,7 @@ umask 077
 # bash 4.0+ 必需（关联数组）
 [ "${BASH_VERSINFO[0]:-0}" -ge 4 ] || { echo "需要 Bash 4.0+（Debian/Ubuntu 默认满足；macOS /bin/bash 3.2 不支持），当前: ${BASH_VERSION:-unknown}" >&2; exit 1; }
 
-VERSION="4.2.8"
+VERSION="4.2.9"
 DEFAULT_SCRIPT_URL="https://raw.githubusercontent.com/DDIPP1005/PD-proxy/main/install.sh"
 SCRIPT_URL="${PD_SCRIPT_URL:-$DEFAULT_SCRIPT_URL}"
 _PD_SCRIPT_SOURCE="${BASH_SOURCE[0]}"
@@ -48,15 +48,15 @@ PD-proxy v${VERSION} — 多协议代理一键部署
   pd --doctor [--json]     只读诊断（不代表真实客户端验收）
   pd --bbr                 开启BBR  pd --bbrv3     BBRv3内核
   pd --update              只更新管理脚本，代理服务继续运行
-  pd --remove-all [--yes]  卸载全部
+  pd --remove-all [--yes]  卸载全部（发现未纳入管理的旧协议时保留资源并退出）
   pd --self-test          只读静态自检（上线前建议运行）
   交互菜单 → 端口转发     IPv4 / IPv6 / 域名，单端口或端口段，TCP / UDP / TCP+UDP
   pd --forward-refresh     仅刷新转发目标域名（需要 root）
   交互菜单 → 更新中心     查看版本、确认升级、查看更新历史
   终端自动适配宽度，NO_COLOR=1 可关闭颜色
 
-协议: snell (Snell v4/v5/v6；ShadowTLS 可选且可后续启用/关闭) | hy2 | vless | anytls
-升级组件: snell | shadowtls | hy2 | vless | anytls
+协议: snell (Snell v4/v5/v6；ShadowTLS 可选且可后续启用/关闭) | hy2 | vless
+升级组件: snell | shadowtls | hy2 | vless
 Snell 仅在当前大版本内升级，v6 允许 Beta/RC。服务端升级可能中断连接。
 协议回滚不完整时保留受保护的备份，请按提示先检查恢复情况。
 重复安装默认保留现有配置和版本。切换 ShadowTLS 请用 Snell 管理菜单。
@@ -67,15 +67,13 @@ Snell 深入管理中选择 [11] 迁移，成功后需同步修改客户端模�
 增强选项(环境变量):
   PD_SNELL_MAJOR=4|5|6  PD_SNELL_MODE=shadowtls  PD_SNELL_TLS_VERSION=v3
   PD_SNELL_V6_MODE=default|unshaped（直连模式）  PD_HY2_HOP=5  PD_HY2_HOP_RANGE=30000-30100
-  PD_SNELL_PORT=12345  PD_HY2_PORT=23456  PD_VLESS_PORT=34567  PD_ANYTLS_PORT=45678
+  PD_SNELL_PORT=12345  PD_HY2_PORT=23456  PD_VLESS_PORT=34567
   PD_VLESS_DEST=host:443  PD_VLESS_SNI=域名（默认目标域名，多项用逗号分隔，首项用于客户端）
   PD_VLESS_FP=chrome|firefox|safari|ios|randomized  传输仅支持 TCP + REALITY + Vision
   协议管理 → VLESS [8] 修改目标、SNI 或指纹。目标变更前检查 TLS 1.3、证书和 HTTP/2。
   PD_SNELL_MANUAL_TIMEOUT=6  PD_SNELL_PROBE_PARALLEL=12  PD_SNELL_VERSION=v6.0.0rc
   PD_BBR_BANDWIDTH=1000  PD_BBR_REGION=asia
   PD_LISTEN_FAMILY=auto  PD_PUBLIC_HOST=proxy.example.com
-  PD_ANYTLS_BACKEND=sing-box|anytls-go  PD_ANYTLS_DOMAIN=node.example.com
-  PD_ANYTLS_CERT_MODE=auto|existing|acme|self-signed  PD_ANYTLS_REUSE=auto|true|false
   PD_PUBLIC_IPV4=203.0.113.10  PD_PUBLIC_IPV6=2001:db8::10
   PD_STRICT_CHECKSUM=1  PD_SCRIPT_SHA256=<64位十六进制摘要>
 
@@ -153,18 +151,6 @@ PD_OPT_VLESS_DEST="${PD_VLESS_DEST:-addons.mozilla.org:443}"
 PD_OPT_VLESS_SNI="${PD_VLESS_SNI:-${PD_OPT_VLESS_DEST%:*}}"
 PD_OPT_VLESS_TRANSPORT="${PD_VLESS_TRANSPORT:-tcp}"
 PD_OPT_VLESS_FP="${PD_VLESS_FP:-chrome}"                # chrome | firefox | safari | ios | randomized
-
-# AnyTLS 选项
-PD_OPT_ANYTLS_BACKEND="${PD_ANYTLS_BACKEND:-sing-box}"  # sing-box | anytls-go
-PD_OPT_ANYTLS_DOMAIN="${PD_ANYTLS_DOMAIN:-${PD_PUBLIC_HOST:-}}"
-PD_OPT_ANYTLS_CERT_MODE="${PD_ANYTLS_CERT_MODE:-auto}"  # auto | existing | acme | self-signed
-PD_OPT_ANYTLS_CERT_PATH="${PD_ANYTLS_CERT_PATH:-}"
-PD_OPT_ANYTLS_KEY_PATH="${PD_ANYTLS_KEY_PATH:-}"
-PD_OPT_ANYTLS_PADDING="${PD_ANYTLS_PADDING:-standard}"  # standard/default/auto 或 none
-PD_OPT_ANYTLS_SNI="${PD_ANYTLS_SNI:-${PD_OPT_ANYTLS_DOMAIN:-}}"
-PD_OPT_ANYTLS_REUSE="${PD_ANYTLS_REUSE:-auto}"          # auto | true | false
-PD_OPT_ANYTLS_SKIP_CERT_VERIFY="${PD_ANYTLS_SKIP_CERT_VERIFY:-0}"
-PD_OPT_ANYTLS_SINGBOX_VERSION="${PD_ANYTLS_SINGBOX_VERSION:-}"
 
 # 轻量化选项
 PD_OPT_INSTALL_QR="${PD_INSTALL_QR:-0}"                  # 1=安装 qrencode 生成二维码
@@ -375,8 +361,6 @@ write_worker_save_state() {
         PD_OPT_SNELL_TLS_SNI PD_OPT_SNELL_TLS_PASS PD_OPT_SNELL_TLS_VERSION \
         PD_OPT_HY2_HOP PD_OPT_HY2_HOP_RANGE PD_OPT_VLESS_DEST PD_OPT_VLESS_SNI \
         PD_OPT_VLESS_TRANSPORT PD_OPT_VLESS_FP \
-        PD_OPT_ANYTLS_BACKEND PD_OPT_ANYTLS_DOMAIN PD_OPT_ANYTLS_CERT_MODE PD_OPT_ANYTLS_CERT_PATH PD_OPT_ANYTLS_KEY_PATH \
-        PD_OPT_ANYTLS_PADDING PD_OPT_ANYTLS_SNI PD_OPT_ANYTLS_REUSE PD_OPT_ANYTLS_SKIP_CERT_VERIFY PD_OPT_ANYTLS_SINGBOX_VERSION \
         PD_OPT_INSTALL_QR $(compgen -A variable PD_); do
         case "$name" in
             ''|*[!A-Za-z0-9_]*) continue ;;
@@ -549,10 +533,6 @@ get_ip() {
     if [ -n "${PD_PUBLIC_HOST:-}" ]; then
         validate_hostname "$PD_PUBLIC_HOST" "PD_PUBLIC_HOST"
         PUBLIC_HOST="$PD_PUBLIC_HOST"
-    elif [ -n "${PD_ANYTLS_DOMAIN:-}" ] && [ "${PD_ANYTLS_BACKEND:-sing-box}" = sing-box ]; then
-        # PD_ANYTLS_DOMAIN public host fallback
-        validate_hostname "$PD_ANYTLS_DOMAIN" "PD_ANYTLS_DOMAIN"
-        PUBLIC_HOST="$PD_ANYTLS_DOMAIN"
     fi
     if [ -n "${PD_PUBLIC_IPV4:-}" ]; then
         valid_ipv4 "$PD_PUBLIC_IPV4" || die "PD_PUBLIC_IPV4 不是有效 IPv4 地址"
@@ -642,7 +622,6 @@ output_hosts() {
         snell) service=snell; transport=tcp; [ -f "$SYSTEMD_DIR/shadowtls-snell.service" ] && service=shadowtls-snell ;;
         hy2) service=hysteria2; transport=udp ;;
         vless) service=xray; transport=tcp ;;
-        anytls) service=anytls; transport=tcp ;;
         *) return 1 ;;
     esac
     if [[ "$port" =~ ^[0-9]+$ ]] && systemctl is-active --quiet "$service" 2>/dev/null; then
@@ -806,18 +785,6 @@ json_escape() {
     printf '%s' "$s"
 }
 
-url_escape() {
-    local s="$1" i c out=""
-    for ((i=0; i<${#s}; i++)); do
-        c="${s:i:1}"
-        case "$c" in
-            [a-zA-Z0-9.~_-]) out+="$c" ;;
-            *) printf -v out '%s%%%02X' "$out" "'$c" ;;
-        esac
-    done
-    printf '%s' "$out"
-}
-
 # 只读 GitHub 发布对象的顶层 tag_name，不把嵌套字段或正文示例当成版本。
 json_tag_name() {
     LC_ALL=C awk '
@@ -851,7 +818,6 @@ release_failure_hint() {
         28) echo "GitHub API 请求超时，请稍后重试" ;;
         47) echo "GitHub API 跳转过多，请检查更新源" ;;
         60) echo "GitHub HTTPS 证书验证失败" ;;
-        64) echo "指定的 sing-box 版本格式无效" ;;
         *) echo "GitHub API 传输中断或失败，请检查网络" ;;
     esac
 }
@@ -1293,7 +1259,7 @@ verify_and_record_listen_families() {
 protocol_transport() {
     case "$1" in
         hy2) echo udp ;;
-        snell|vless|anytls) echo tcp ;;
+        snell|vless) echo tcp ;;
         *) return 1 ;;
     esac
 }
@@ -1426,10 +1392,6 @@ menu_field() {
         fi
         warn "请重新填写此项，其他输入已保留"
     done
-}
-
-menu_existing_file() {
-    [ -n "$1" ] && [ -s "$1" ] || { err "请选择存在且非空的文件"; return 1; }
 }
 
 menu_pause() {
@@ -1693,27 +1655,6 @@ clear_hy2_hop_rules() {
     systemctl daemon-reload
 }
 
-extract_targz_binary() {
-    local archive="$1" expected="$2" target="$3" label="$4" tmpdir source rc=0
-    tar -tzf "$archive" | archive_paths_are_safe || return 1
-    mktemp_dir_pd tmpdir
-    if ! tar -xzf "$archive" -C "$tmpdir"; then
-        rc=1
-    elif find "$tmpdir" -type l -print -quit | grep -q .; then
-        err "$label 压缩包包含符号链接，拒绝安装"
-        rc=1
-    else
-        source=$(find "$tmpdir" -type f -name "$expected" -print -quit) || rc=1
-        if [ -z "${source:-}" ]; then
-            err "$label 压缩包未找到 $expected"
-            rc=1
-        else
-            install -m 0755 -o root -g root "$source" "$target" || rc=1
-        fi
-    fi
-    return "$rc"
-}
-
 verify_download() {
     local file="$1" label="$2" min_bytes="${3:-100000}"
     if [ ! -f "$file" ]; then
@@ -1972,12 +1913,6 @@ install_deps() {
     fi
     case "$proto" in
         snell|vless) command -v unzip >/dev/null 2>&1 || missing="$missing unzip" ;;
-        anytls)
-            if [ "${PD_OPT_ANYTLS_BACKEND:-sing-box}" = "anytls-go" ]; then
-                command -v unzip >/dev/null 2>&1 || missing="$missing unzip"
-            else
-                command -v tar >/dev/null 2>&1 || missing="$missing tar"
-            fi ;;
     esac
     if [ "$proto" = "hy2" ] && [ "${PD_OPT_HY2_HOP:-0}" -ge 3 ] 2>/dev/null; then
         command -v nft >/dev/null 2>&1 || missing="$missing nftables"
@@ -2223,38 +2158,24 @@ register_protocols() {
     PROTO[vless_bin]="/opt/xray/xray"
     PROTO[vless_service]="xray"
     PROTO[vless_disk]="60"
-
-    # ---- AnyTLS ----
-    PROTO[anytls_key]="anytls"
-    PROTO[anytls_name]="AnyTLS"
-    PROTO[anytls_dir]="/opt/anytls"
-    PROTO[anytls_bin]="/opt/anytls/sing-box"
-    PROTO[anytls_service]="anytls"
-    PROTO[anytls_disk]="20"
 }
 
 # 获取协议元数据
 pkey()   { echo "${PROTO[${1}_key]}"; }
 pname()  { echo "${PROTO[${1}_name]}"; }
 pdir()   { echo "${PROTO[${1}_dir]}"; }
-pbin()   {
-    if [ "${1:-}" = anytls ] && declare -F anytls_bin_path >/dev/null 2>&1; then
-        anytls_bin_path
-        return
-    fi
-    echo "${PROTO[${1}_bin]}"
-}
+pbin()   { echo "${PROTO[${1}_bin]}"; }
 psvc()   { echo "${PROTO[${1}_service]}"; }
 pdisk()  { echo "${PROTO[${1}_disk]}"; }
 
-ALL_PROTOS="snell hy2 vless anytls"
+ALL_PROTOS="snell hy2 vless"
 
 # 协议名归一化（别名 → 标准名）
 resolve_proto() {
     case "${1}" in
         hy2|hysteria2) echo "hy2" ;;
         vless|xray)     echo "vless" ;;
-        snell|anytls)   echo "${1}" ;;
+        snell)          echo "snell" ;;
         *)              return 1 ;;
     esac
 }
@@ -2562,25 +2483,14 @@ transaction_run() {
 # ============================================================
 
 write_systemd() {
-    local svc="$1" bin="$2" args="$3" mode=644 identity="" address_families="AF_INET AF_INET6"
-    if [ "$svc" = anytls ]; then
-        mode=600
-        if declare -F anytls_backend >/dev/null 2>&1 && [ "$(anytls_backend 2>/dev/null || echo anytls-go)" = sing-box ]; then
-            # sing-box 稳定模式需要读取证书私钥；保持 root 运行并通过 systemd 沙箱收紧权限。
-            identity=$'AmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\nPrivateDevices=yes\nProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectControlGroups=yes\nRestrictSUIDSGID=yes'
-            address_families="AF_INET AF_INET6 AF_NETLINK"
-        else
-            identity=$'DynamicUser=yes\nAmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\nPrivateDevices=yes\nProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectControlGroups=yes\nRestrictSUIDSGID=yes'
-        fi
-    fi
-    atomic_write_file "$SYSTEMD_DIR/${svc}.service" "$mode" <<EOF
+    local svc="$1" bin="$2" args="$3"
+    atomic_write_file "$SYSTEMD_DIR/${svc}.service" 644 <<EOF
 [Unit]
 Description=PD-proxy: ${svc}
 After=network.target
 
 [Service]
 Type=simple
-${identity}
 ExecStart=${bin} ${args}
 Restart=always
 RestartSec=5
@@ -2588,7 +2498,7 @@ LimitNOFILE=32768
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
-RestrictAddressFamilies=${address_families}
+RestrictAddressFamilies=AF_INET AF_INET6
 PrivateTmp=yes
 
 [Install]
@@ -2731,7 +2641,6 @@ stage_protocol_binary() (
     mktemp_dir_pd work
     case "$proto" in
         snell|hy2|vless|shadowtls) "${proto}_download" "$ver" "$work/candidate" || return 1 ;;
-        anytls) anytls_download "$ver" "$work/candidate" "${4:-}" || return 1 ;;
         *) err "不支持的升级组件"; return 1 ;;
     esac
     [ -f "$work/candidate" ] && [ ! -L "$work/candidate" ] && [ -x "$work/candidate" ] || return 1
@@ -2897,21 +2806,6 @@ repair_vless_ipv6() {
         awk -v host="$PD_LISTEN_HOST" '{print} /"inbounds"[[:space:]]*:[[:space:]]*\[\{/ && !done {print "    \"listen\": \"" host "\","; done=1}' "$cfg" \
             | atomic_write_file "$cfg" 600 || return 1
     fi
-}
-
-repair_anytls_ipv6() {
-    local port bin svc args
-    port=$(state_get anytls "port")
-    [ -n "$port" ] || return 0
-    bin=$(pbin anytls)
-    svc=$(psvc anytls)
-    [ -x "$bin" ] || return 0
-    PD_LISTEN_FAMILY="${PD_LISTEN_FAMILY:-$(state_get anytls listen_family 2>/dev/null || echo auto)}"
-    [ -n "$PD_LISTEN_FAMILY" ] || PD_LISTEN_FAMILY=auto
-    prepare_listen_family
-    args=$(anytls_service_args "$port")
-    write_systemd "$svc" "$bin" "$args" || return 1
-    systemctl daemon-reload || return 1
 }
 
 # ============================================================
@@ -3617,330 +3511,6 @@ vless_output() {
     output_footer
 }
 
-# ---- AnyTLS ----
-anytls_backend() {
-    local backend=""
-    backend=$(state_get anytls backend 2>/dev/null || true)
-    [ -n "$backend" ] || backend=$(cat "$(pdir anytls)/.backend" 2>/dev/null || true)
-    if [ -z "$backend" ]; then
-        if [ -x "$(pdir anytls)/anytls-server" ] && [ ! -x "$(pdir anytls)/sing-box" ]; then
-            backend="anytls-go"
-        else
-            backend="${PD_OPT_ANYTLS_BACKEND:-sing-box}"
-        fi
-    fi
-    case "$backend" in
-        sing-box|anytls-go) printf '%s
-' "$backend" ;;
-        *) die "PD_ANYTLS_BACKEND 仅支持 sing-box 或 anytls-go，当前: $backend" ;;
-    esac
-}
-
-anytls_bin_path() {
-    case "$(anytls_backend)" in
-        sing-box) echo "$(pdir anytls)/sing-box" ;;
-        anytls-go) echo "$(pdir anytls)/anytls-server" ;;
-    esac
-}
-
-anytls_get_version() {
-    local backend v
-    backend=$(anytls_backend) || return 1
-    case "$backend" in
-        sing-box)
-            if [ -n "${PD_OPT_ANYTLS_SINGBOX_VERSION:-}" ]; then
-                v="v${PD_OPT_ANYTLS_SINGBOX_VERSION#v}"
-                valid_update_version "$v" || { err "$(release_failure_hint 64 anytls)"; return 64; }
-                echo "$v"
-                return 0
-            fi
-            github_release_version SagerNet/sing-box anytls ;;
-        anytls-go) github_release_version anytls/anytls-go anytls ;;
-        *) return 1 ;;
-    esac
-}
-
-anytls_download_singbox() {
-    local ver="$1" target="$2" arch_asset="$ARCH"
-    local ver_num="${ver#v}"
-    require_version "$ver" "sing-box"
-    case "$arch_asset" in amd64|arm64) ;; *) die "sing-box AnyTLS 仅支持当前脚本已验证架构 amd64/arm64，当前: $arch_asset" ;; esac
-    local asset="sing-box-${ver_num}-linux-${arch_asset}.tar.gz"
-    local url="https://github.com/SagerNet/sing-box/releases/download/${ver}/${asset}"
-    step "下载 sing-box $ver ..."
-    local tmptgz
-    mktemp_pd tmptgz
-    download_https "$url" "$tmptgz" "sing-box $ver" "SagerNet/sing-box" "$ver" "$asset" \
-        || die "sing-box 下载失败: $url"
-    extract_targz_binary "$tmptgz" sing-box "$target" "sing-box" \
-        || die "sing-box 安全解压失败"
-    rm -f "$tmptgz"
-    verify_download "$target" "sing-box" 5000000 || return 1
-    info "sing-box 下载完成"
-}
-
-anytls_download_legacy() {
-    local ver="$1" target="$2"
-    local ver_num="${ver#v}"
-    local url="https://github.com/anytls/anytls-go/releases/download/${ver}/anytls_${ver_num}_linux_${ARCH}.zip"
-    step "下载 AnyTLS $ver ..."
-    local tmpzip
-    mktemp_pd tmpzip
-    download_https "$url" "$tmpzip" "AnyTLS $ver" "anytls/anytls-go" "$ver" \
-        || die "AnyTLS 下载失败: $url"
-    extract_zip_binary "$tmpzip" anytls-server "$target" "AnyTLS" \
-        || die "AnyTLS 安全解压失败"
-    rm -f "$tmpzip"
-    verify_download "$target" "AnyTLS" 1000000 || return 1
-    info "AnyTLS 下载完成"
-}
-
-anytls_download() {
-    local ver="$1" target="${2:-}" backend="${3:-}"
-    [ -n "$backend" ] || backend=$(anytls_backend) || return 1
-    if [ -z "$target" ]; then
-        target=$(pbin anytls) || return 1
-        mkdir -p "${target%/*}" || return 1
-        chmod 755 "${target%/*}" || return 1
-    fi
-    case "$backend" in
-        sing-box) anytls_download_singbox "$ver" "$target" ;;
-        anytls-go) anytls_download_legacy "$ver" "$target" ;;
-        *) err "无法确认 AnyTLS 后端"; return 1 ;;
-    esac
-}
-
-anytls_cert_paths() {
-    local domain="$1"
-    local cert="${PD_OPT_ANYTLS_CERT_PATH:-}"
-    local key="${PD_OPT_ANYTLS_KEY_PATH:-}"
-    if [ -z "$cert" ] || [ -z "$key" ]; then
-        cert="/etc/letsencrypt/live/${domain}/fullchain.pem"
-        key="/etc/letsencrypt/live/${domain}/privkey.pem"
-    fi
-    printf '%s
-%s
-' "$cert" "$key"
-}
-
-anytls_prepare_cert() {
-    local domain="$1" mode="$PD_OPT_ANYTLS_CERT_MODE" cert key paths
-    paths=$(anytls_cert_paths "$domain")
-    cert=$(printf '%s
-' "$paths" | sed -n '1p')
-    key=$(printf '%s
-' "$paths" | sed -n '2p')
-    case "$mode" in
-        auto)
-            if [ -s "$cert" ] && [ -s "$key" ]; then
-                mode="existing"
-            else
-                mode="acme"
-            fi ;;
-        existing|acme|self-signed) ;;
-        *) die "PD_ANYTLS_CERT_MODE 仅支持 auto/existing/acme/self-signed，当前: $mode" ;;
-    esac
-    case "$mode" in
-        existing)
-            [ -s "$cert" ] && [ -s "$key" ] || die "证书不存在，请设置 PD_ANYTLS_CERT_MODE=acme 或提供 PD_ANYTLS_CERT_PATH/PD_ANYTLS_KEY_PATH" ;;
-        acme)
-            command -v certbot >/dev/null 2>&1 || {
-                info "安装 certbot ..."
-                apt-get update -qq || die "apt-get update 失败，请检查网络"
-                apt-get install -y -qq certbot >/dev/null || die "certbot 安装失败"
-            }
-            if [ ! -s "$cert" ] || [ ! -s "$key" ]; then
-                warn "将使用 certbot standalone 为 $domain 申请证书；请确保 DNS 已解析到本机，80/TCP 未被占用且云防火墙已放行。"
-                if port_in_use 80; then
-                    die "80/TCP 已被占用，certbot standalone 无法申请证书；请先释放 80 端口，或设置 PD_ANYTLS_CERT_MODE=existing 并提供证书路径"
-                fi
-                certbot certonly --standalone -d "$domain" --agree-tos --register-unsafely-without-email --non-interactive \
-                    || die "Let's Encrypt 证书申请失败"
-            fi ;;
-        self-signed)
-            cert="$(pdir anytls)/certs/fullchain.pem"
-            key="$(pdir anytls)/certs/privkey.pem"
-            mkdir -p "$(pdir anytls)/certs"
-            if [ ! -s "$cert" ] || [ ! -s "$key" ]; then
-                warn "正在生成自签证书，仅建议测试/备用；Surge 输出会带 skip-cert-verify=true"
-                openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 3650 \
-                    -subj "/CN=${domain}" -keyout "$key" -out "$cert" >/dev/null 2>&1 \
-                    || die "自签证书生成失败"
-            fi ;;
-    esac
-    [ -s "$cert" ] && [ -s "$key" ] || die "证书文件无效: $cert / $key"
-    printf '%s
-' "$cert" | atomic_write_file "$(pdir anytls)/.cert" 600
-    printf '%s
-' "$key" | atomic_write_file "$(pdir anytls)/.key" 600
-    printf '%s
-' "$mode" | atomic_write_file "$(pdir anytls)/.cert_mode" 600
-}
-
-anytls_configure_singbox() {
-    local port="$1" pass="$2"
-    local domain="${PD_OPT_ANYTLS_DOMAIN:-}"
-    local sni="${PD_OPT_ANYTLS_SNI:-}"
-    local reuse="${PD_OPT_ANYTLS_REUSE:-auto}"
-    [ -n "$domain" ] || domain="${sni:-${PUBLIC_HOST:-}}"
-    [ -n "$domain" ] || die "sing-box AnyTLS 稳定模式需要域名：请设置 PD_ANYTLS_DOMAIN=node.example.com 或 PD_PUBLIC_HOST=node.example.com"
-    validate_hostname "$domain" "PD_ANYTLS_DOMAIN"
-    [ -n "$sni" ] || sni="$domain"
-    validate_hostname "$sni" "PD_ANYTLS_SNI"
-    [ "$sni" = "$domain" ] || die "AnyTLS sing-box 稳定模式要求 PD_ANYTLS_SNI 与 PD_ANYTLS_DOMAIN 相同，以保证 TLS 证书主机名校验；当前 SNI=$sni domain=$domain"
-    case "$reuse" in auto|true|false) ;; *) die "PD_ANYTLS_REUSE 仅支持 auto/true/false，当前: $reuse" ;; esac
-    anytls_prepare_cert "$domain"
-    local cert key cert_mode listen_json padding_json=""
-    cert=$(cat "$(pdir anytls)/.cert")
-    key=$(cat "$(pdir anytls)/.key")
-    cert_mode=$(cat "$(pdir anytls)/.cert_mode")
-    listen_json=$(json_escape "$PD_LISTEN_HOST")
-    case "$PD_OPT_ANYTLS_PADDING" in
-        standard|default|auto) padding_json='' ;;
-        none) padding_json=',
-      "padding_scheme": []' ;;
-        *) die "sing-box AnyTLS 目前支持 PD_ANYTLS_PADDING=standard/default/auto/none，当前: $PD_OPT_ANYTLS_PADDING" ;;
-    esac
-    printf '%s
-' "sing-box" | atomic_write_file "$(pdir anytls)/.backend" 600
-    printf '%s
-' "$pass" | atomic_write_file "$(pdir anytls)/.password" 600
-    printf '%s
-' "$sni" | atomic_write_file "$(pdir anytls)/.sni" 600
-    printf '%s
-' "$domain" | atomic_write_file "$(pdir anytls)/.domain" 600
-    printf '%s
-' "${PD_OPT_ANYTLS_PADDING:-standard}" | atomic_write_file "$(pdir anytls)/.padding" 600
-    printf '%s
-' "$reuse" | atomic_write_file "$(pdir anytls)/.reuse" 600
-    printf '%s
-' "$cert_mode" | atomic_write_file "$(pdir anytls)/.cert_mode" 600
-    atomic_write_file "$(pdir anytls)/config.json" 600 <<EOF
-{
-  "log": {
-    "level": "warn",
-    "timestamp": true
-  },
-  "inbounds": [
-    {
-      "type": "anytls",
-      "tag": "anytls-in",
-      "listen": "${listen_json}",
-      "listen_port": ${port},
-      "users": [
-        {
-          "name": "pd",
-          "password": "$(json_escape "$pass")"
-        }
-      ]${padding_json},
-      "tls": {
-        "enabled": true,
-        "server_name": "$(json_escape "$sni")",
-        "certificate_path": "$(json_escape "$cert")",
-        "key_path": "$(json_escape "$key")"
-      }
-    }
-  ],
-  "outbounds": [
-    {
-      "type": "direct",
-      "tag": "direct"
-    }
-  ]
-}
-EOF
-    "$(pdir anytls)/sing-box" check -c "$(pdir anytls)/config.json" >/dev/null \
-        || die "sing-box AnyTLS 配置检查失败"
-}
-
-anytls_configure_legacy() {
-    local port="$1" pass="$2"
-    local padding="${PD_OPT_ANYTLS_PADDING}"
-    local sni="${PD_OPT_ANYTLS_SNI}"
-    case "$padding" in standard|deep|fixed|none|default|auto) ;; *) die "PD_ANYTLS_PADDING 无效: $padding" ;; esac
-    [ "$padding" = "standard" ] || [ "$padding" = "default" ] || [ "$padding" = "auto" ] || warn "当前 anytls-server 未启用预设填充参数，PD_ANYTLS_PADDING=$padding 已忽略"
-    [ -z "$sni" ] || validate_hostname "$sni" "PD_ANYTLS_SNI"
-    printf '%s
-' "anytls-go" | atomic_write_file "$(pdir anytls)/.backend" 600
-    printf '%s
-' "$pass" | atomic_write_file "$(pdir anytls)/.password" 600
-    printf '%s
-' "server-default" | atomic_write_file "$(pdir anytls)/.padding" 600
-    if [ -n "$sni" ]; then
-        printf '%s
-' "$sni" | atomic_write_file "$(pdir anytls)/.sni" 600
-    else
-        rm -f "$(pdir anytls)/.sni"
-    fi
-}
-
-anytls_configure() {
-    local port="$1" pass="$2"
-    case "$(anytls_backend)" in
-        sing-box) anytls_configure_singbox "$port" "$pass" ;;
-        anytls-go) anytls_configure_legacy "$port" "$pass" ;;
-    esac
-}
-
-anytls_service_args() {
-    local port="$1"
-    case "$(anytls_backend)" in
-        sing-box)
-            echo "run -c $(pdir anytls)/config.json" ;;
-        anytls-go)
-            local pass listen_host
-            pass=$(cat "$(pdir anytls)/.password" 2>/dev/null || echo "")
-            pass=$(systemd_escape_arg "$pass")
-            listen_host=$(listen_endpoint "$port")
-            echo "-l ${listen_host} -p ${pass}" ;;
-    esac
-}
-
-anytls_output() {
-    local port="$1" pass="$2"
-    local backend padding sni domain cert_mode reuse insecure_arg="" surge_extra="" query="" link link6 host4 host6
-    backend=$(anytls_backend)
-    padding=$(cat "$(pdir anytls)/.padding" 2>/dev/null || echo "standard")
-    sni=$(cat "$(pdir anytls)/.sni" 2>/dev/null || echo "")
-    domain=$(cat "$(pdir anytls)/.domain" 2>/dev/null || echo "")
-    cert_mode=$(cat "$(pdir anytls)/.cert_mode" 2>/dev/null || echo "")
-    reuse=$(cat "$(pdir anytls)/.reuse" 2>/dev/null || echo "auto")
-    select_output_hosts anytls || return 1
-    host4="$OUTPUT_HOST4"; host6="$OUTPUT_HOST6"
-    if [ "$backend" = sing-box ]; then
-        [ -n "$sni" ] && surge_extra=", sni=${sni}" && query="?sni=$(url_escape "$sni")"
-        if [ "$cert_mode" = self-signed ] || [ "${PD_OPT_ANYTLS_SKIP_CERT_VERIFY:-0}" = 1 ]; then
-            surge_extra="${surge_extra}, skip-cert-verify=true"
-            insecure_arg="${query:+&}insecure=1"
-            query="${query:-?}${insecure_arg}"
-        fi
-        [ "$reuse" = auto ] || surge_extra="${surge_extra}, reuse=${reuse}"
-    else
-        [ -n "$sni" ] && query="?sni=$(url_escape "$sni")&insecure=1"
-        [ -n "$sni" ] && surge_extra=", sni=${sni}, skip-cert-verify=true"
-    fi
-    link="anytls://${pass}@${host4}:${port}${query}#PD-AnyTLS"
-    [ -n "$host6" ] && link6="anytls://${pass}@${host6}:${port}${query}#PD-AnyTLS-IPv6"
-    output_header "AnyTLS (${backend})" "$port"
-    echo -e "密码:   ${GREEN}${pass}${RESET}"
-    echo -e "后端:   ${DIM}${backend}${RESET}"
-    echo -e "填充:   ${DIM}${padding}${RESET}"
-    [ -n "$domain" ] && echo -e "域名:   ${DIM}${domain}${RESET}"
-    [ -n "$sni" ] && echo -e "SNI:    ${DIM}${sni}${RESET}"
-    [ -n "$cert_mode" ] && echo -e "证书:   ${DIM}${cert_mode}${RESET}"
-    echo ""
-    echo -e "${CYAN}[Surge 配置]${RESET}"
-    echo -e "${GREEN}Proxy = anytls, $(format_surge_host "$host4"), ${port}, password=${pass}${surge_extra}${RESET}"
-    [ -n "$host6" ] && echo -e "${GREEN}Proxy-IPv6 = anytls, $(format_surge_host "$host6"), ${port}, password=${pass}${surge_extra}${RESET}"
-    echo ""
-    echo -e "${CYAN}[Shadowrocket]${RESET}"
-    gen_qr "$link"
-    echo ""
-    echo -e "${CYAN}[通用链接]${RESET}"
-    echo -e "${GREEN}${link}${RESET}"
-    [ -n "${link6:-}" ] && echo -e "${GREEN}${link6}${RESET}"
-    output_footer
-}
 # ============================================================
 # 统一安装流水线（核心 — 所有协议走同一套流程）
 # ============================================================
@@ -3949,26 +3519,6 @@ install_protocol() {
     local proto="$1" key cur_sts=false want_sts=false current_major requested_major
     assert_base_dir_safe || return 1
     key=$(pkey "$proto")
-    if state_installed "$key" && [ "$proto" = anytls ] && [ -n "${PD_ANYTLS_BACKEND:-}" ]; then
-        local installed_backend desired_backend
-        desired_backend="${PD_OPT_ANYTLS_BACKEND:-sing-box}"
-        installed_backend=$(state_get anytls backend 2>/dev/null || true)
-        [ -n "$installed_backend" ] || installed_backend=$(cat "$(pdir anytls)/.backend" 2>/dev/null || true)
-        if [ -z "$installed_backend" ]; then
-            if [ -x "$(pdir anytls)/anytls-server" ] && [ ! -x "$(pdir anytls)/sing-box" ]; then
-                installed_backend="anytls-go"
-            elif [ -x "$(pdir anytls)/sing-box" ]; then
-                installed_backend="sing-box"
-            else
-                installed_backend="unknown"
-            fi
-        fi
-        case "$desired_backend" in sing-box|anytls-go) ;; *) die "PD_ANYTLS_BACKEND 仅支持 sing-box 或 anytls-go，当前: $desired_backend" ;; esac
-        if [ "$installed_backend" != unknown ] && [ "$desired_backend" != "$installed_backend" ]; then
-            err "AnyTLS 已安装为 ${installed_backend}，当前请求 ${desired_backend}；为避免混合升级，请先执行: sudo pd --uninstall anytls，再重新安装"
-            return 1
-        fi
-    fi
     if state_installed "$key"; then
         if [ "$proto" = snell ]; then
             current_major=$(snell_installed_major) || return 1
@@ -4020,9 +3570,6 @@ install_protocol_impl() {
         case "$PD_OPT_SNELL_V6_MODE" in default|unshaped) ;; *) die "PD_SNELL_V6_MODE仅支持default或unshaped" ;; esac
         display_name="Snell v${PD_OPT_SNELL_MAJOR}"
         [ "$PD_OPT_SNELL_MODE" = shadowtls ] && display_name+=" + ShadowTLS"
-    fi
-    if [ "$proto" = anytls ]; then
-        display_name="AnyTLS ($(anytls_backend))"
     fi
     title "安装 $display_name"
 
@@ -4176,12 +3723,6 @@ install_protocol_impl() {
 
     state_set "$key" "port" "$port"
     state_set "$key" "version" "$ver"
-    if [ "$proto" = anytls ]; then
-        local anytls_backend_state anytls_cert_mode_state
-        anytls_backend_state=$(cat "$(pdir anytls)/.backend" 2>/dev/null || anytls_backend)
-        anytls_cert_mode_state=$(cat "$(pdir anytls)/.cert_mode" 2>/dev/null || echo "")
-        state_set_fields anytls "backend=${anytls_backend_state}" "cert_mode=${anytls_cert_mode_state}"
-    fi
     if [ "$proto" = snell ]; then
         state_set_fields snell \
             "snell_major=$PD_OPT_SNELL_MAJOR" \
@@ -4265,7 +3806,7 @@ uninstall_protocol_impl() {
 # ============================================================
 
 # 将版本查询与写操作分开。交互菜单保存用户看到的结果，写锁内再次核对。
-UPDATE_COMPONENTS=(manager snell shadowtls hy2 vless anytls)
+UPDATE_COMPONENTS=(manager snell shadowtls hy2 vless)
 
 update_component_name() {
     case "$1" in
@@ -4284,7 +3825,7 @@ update_channel() {
 }
 
 inspect_update() {
-    local component="$1" major backend="" candidate label="" unit dir bin
+    local component="$1" major candidate label="" unit dir bin
     UPDATE_NAME=$(update_component_name "$component")
     UPDATE_CURRENT=""
     UPDATE_TARGET=""
@@ -4342,11 +3883,7 @@ inspect_update() {
                 label="发布类型待确认"
             fi
             [[ "$candidate" = "v$major."* ]] || return 1 ;;
-        anytls|hy2|vless|shadowtls)
-            if [ "$component" = anytls ]; then
-                backend=$(anytls_backend) || return 1
-                UPDATE_NAME="AnyTLS ($backend)"
-            fi
+        hy2|vless|shadowtls)
             candidate=$("${component}_get_version") || {
                 UPDATE_HINT="版本查询失败，$(release_failure_hint "$?" "$component")"
                 return 1
@@ -4358,8 +3895,7 @@ inspect_update() {
     UPDATE_CHANNEL="${label:-$(update_channel "$candidate")}"
     if [ "$component" = manager ]; then UPDATE_CHANNEL="管理脚本"; fi
     UPDATE_STATUS=$(update_version_order "$UPDATE_CURRENT" "$candidate") || return 1
-    if { [ "$component" = snell ] && [ -n "${PD_SNELL_VERSION:-}" ]; } ||
-       { [ "$component" = anytls ] && [ "$backend" = sing-box ] && [ -n "${PD_OPT_ANYTLS_SINGBOX_VERSION:-}" ]; }; then
+    if [ "$component" = snell ] && [ -n "${PD_SNELL_VERSION:-}" ]; then
         UPDATE_CHANNEL+=" · 指定版本"
     fi
     UPDATE_HINT=""
@@ -4472,7 +4008,7 @@ show_update_history() {
     if [ -f "$file" ] && [ ! -L "$file" ] && [ -r "$file" ]; then
         while read -r stamp component before after extra; do
             [[ "$stamp" =~ ^[0-9-]+T[0-9:]+Z$ ]] && [ -z "$extra" ] || continue
-            case "$component" in manager|snell|shadowtls|hy2|vless|anytls) ;; *) continue ;; esac
+            case "$component" in manager|snell|shadowtls|hy2|vless) ;; *) continue ;; esac
             valid_update_version "$before" && valid_update_version "$after" || continue
             if [ "${2:-}" = panel ]; then
                 printf '  %b%s %s UTC%b\n  %s  v%s → v%s\n' "$DIM" "${stamp%%T*}" "${stamp:11:5}" "$RESET" \
@@ -4489,7 +4025,7 @@ show_update_history() {
 
 upgrade_protocol() {
     local proto="$1" expected="${2:-}" bin staged replacement rc
-    case "$proto" in snell|shadowtls|hy2|vless|anytls) ;; *) return 1 ;; esac
+    case "$proto" in snell|shadowtls|hy2|vless) ;; *) return 1 ;; esac
     inspect_update "$proto" || { err "${UPDATE_NAME}：${UPDATE_HINT}"; return 1; }
     display_update
     case "$UPDATE_STATUS" in
@@ -4498,7 +4034,7 @@ upgrade_protocol() {
         *) return 1 ;;
     esac
     if [ -n "$expected" ] && [ "$expected" != "$UPDATE_CURRENT|$UPDATE_TARGET|$UPDATE_CHANNEL|$UPDATE_NAME" ]; then
-        err "版本或后端已变化，请重新检查并确认"
+        err "版本或组件已变化，请重新检查并确认"
         return 1
     fi
     bin=$(pbin "$proto") || return 1
@@ -4747,30 +4283,6 @@ show_config_only() {
             local uuid
             uuid=$(json_value "id" "$(pdir vless)/config.json" || true)
             vless_output "$port" "$uuid" plain || return 1 ;;
-        anytls)
-            local pass backend padding sni domain cert_mode reuse host4 host6 query="" surge_extra=""
-            pass=$(cat "$(pdir anytls)/.password" 2>/dev/null || echo "")
-            [ -n "$pass" ] || { err "AnyTLS 密码缺失，拒绝生成配置"; return 1; }
-            backend=$(anytls_backend)
-            padding=$(cat "$(pdir anytls)/.padding" 2>/dev/null || echo "standard")
-            sni=$(cat "$(pdir anytls)/.sni" 2>/dev/null || echo "")
-            domain=$(cat "$(pdir anytls)/.domain" 2>/dev/null || echo "")
-            cert_mode=$(cat "$(pdir anytls)/.cert_mode" 2>/dev/null || echo "")
-            reuse=$(cat "$(pdir anytls)/.reuse" 2>/dev/null || echo "auto")
-            select_output_hosts anytls || return 1
-            host4="$OUTPUT_HOST4"; host6="$OUTPUT_HOST6"
-            if [ "$backend" = sing-box ]; then
-                [ -n "$sni" ] && surge_extra=", sni=${sni}" && query="?sni=$(url_escape "$sni")"
-                if [ "$cert_mode" = self-signed ]; then surge_extra="${surge_extra}, skip-cert-verify=true"; query="${query:-?}${query:+&}insecure=1"; fi
-                [ "$reuse" = auto ] || surge_extra="${surge_extra}, reuse=${reuse}"
-            else
-                [ -n "$sni" ] && surge_extra=", sni=${sni}, skip-cert-verify=true" && query="?sni=$(url_escape "$sni")&insecure=1"
-            fi
-            echo "Proxy = anytls, $(format_surge_host "$host4"), ${port}, password=${pass}${surge_extra}"
-            [ -n "$host6" ] && echo "Proxy-IPv6 = anytls, $(format_surge_host "$host6"), ${port}, password=${pass}${surge_extra}"
-            echo ""
-            echo "# Shadowrocket: anytls://${pass}@${host4}:${port}${query}#PD-AnyTLS"
-            [ -n "$host6" ] && echo "# Shadowrocket-IPv6: anytls://${pass}@${host6}:${port}${query}#PD-AnyTLS-IPv6" ;;
     esac
     return 0
 }
@@ -4916,7 +4428,6 @@ show_config() {
             snell) credential=$(conf_value "psk" "$(pdir snell)/snell.conf" || true) ;;
             hy2) credential=$(yaml_value "password" "$(pdir hy2)/config.yaml" || true) ;;
             vless) credential=$(json_value "id" "$(pdir vless)/config.json" || true) ;;
-            anytls) credential=$(cat "$(pdir anytls)/.password" 2>/dev/null || true) ;;
             *) continue ;;
         esac
         if [ -z "$credential" ]; then
@@ -6697,6 +6208,15 @@ remove_all() {
     fi
 
     local proto failed=0 target entry
+    # 状态文件也保存旧版协议的端口和防火墙归属，整机清理前先核对。
+    if [ -f "$STATE_FILE" ] && ! awk -v known=" $ALL_PROTOS forward " '
+        !index(known, " " $1 " ") {
+            for (i=2; i<=NF; i++) if ($i == "status=installed") exit 1
+        }
+    ' "$STATE_FILE"; then
+        err "无法确认所有已安装协议均受当前版本管理，已取消全部卸载。可单独卸载当前协议，旧协议请用原版本处理。"
+        return 1
+    fi
     if ! forward_remove_all; then
         err "端口转发清理失败；保留 PD-proxy 状态和入口以便重试"
         return 1
@@ -6919,35 +6439,6 @@ doctor_protocol() {
             doctor_add shadowtls.layer fail "Snell 内层或 ShadowTLS 外层未运行/监听"
         fi
     fi
-    if [ "$proto" = anytls ]; then
-        local backend cfg cert key cert_mode domain
-        backend=$(anytls_backend 2>/dev/null || echo unknown)
-        doctor_add anytls.backend ok "AnyTLS 后端: $backend"
-        if [ "$backend" = sing-box ]; then
-            cfg="$(pdir anytls)/config.json"
-            cert=$(cat "$(pdir anytls)/.cert" 2>/dev/null || true)
-            key=$(cat "$(pdir anytls)/.key" 2>/dev/null || true)
-            cert_mode=$(cat "$(pdir anytls)/.cert_mode" 2>/dev/null || true)
-            domain=$(cat "$(pdir anytls)/.domain" 2>/dev/null || true)
-            if [ -s "$cfg" ] && [ -x "$bin" ] && "$bin" check -c "$cfg" >/dev/null 2>&1; then
-                doctor_add anytls.config ok "sing-box 配置校验通过"
-            else
-                doctor_add anytls.config fail "sing-box 配置缺失或校验失败"
-            fi
-            if [ -s "$cert" ] && [ -s "$key" ]; then
-                doctor_add anytls.cert ok "证书文件存在（mode=${cert_mode:-unknown} domain=${domain:-unknown}）"
-                if command -v openssl >/dev/null 2>&1; then
-                    if openssl x509 -checkend 1209600 -noout -in "$cert" >/dev/null 2>&1; then
-                        doctor_add anytls.cert_expiry ok "证书 14 天内不会过期"
-                    else
-                        doctor_add anytls.cert_expiry warn "证书可能在 14 天内过期或无法解析"
-                    fi
-                fi
-            else
-                doctor_add anytls.cert fail "证书或私钥路径缺失/不可读"
-            fi
-        fi
-    fi
     if [ "$proto" = hy2 ]; then
         local hop
         hop=$(state_get hy2 hop 2>/dev/null || true)
@@ -7020,7 +6511,7 @@ doctor_run() {
 }
 
 doctor_protocol_extra() {
-    local proto="$1" port="${2:-}" backend pass conf cert keyfile
+    local proto="$1" port="${2:-}" conf
     case "$proto" in
         snell)
             conf="$(pdir snell)/snell.conf"
@@ -7065,39 +6556,13 @@ doctor_protocol_extra() {
             else
                 doctor_add vless.target warn "目标预检未通过：$reason"
             fi ;;
-        anytls)
-            pass=$(cat "$(pdir anytls)/.password" 2>/dev/null || true)
-            [ -n "$pass" ] && doctor_add anytls.credential ok "AnyTLS 密码存在" \
-                || doctor_add anytls.credential fail "AnyTLS 密码缺失"
-            backend=$(anytls_backend 2>/dev/null || echo unknown)
-            if [ "$backend" = sing-box ]; then
-                conf="$(pdir anytls)/config.json"
-                cert=$(cat "$(pdir anytls)/.cert" 2>/dev/null || true)
-                keyfile=$(cat "$(pdir anytls)/.key" 2>/dev/null || true)
-                if [ -r "$conf" ] && [ -x "$(pbin anytls)" ] && "$(pbin anytls)" check -c "$conf" >/dev/null 2>&1; then
-                    doctor_add anytls.singbox_config ok "sing-box 配置校验通过"
-                else
-                    doctor_add anytls.singbox_config fail "sing-box 配置缺失或校验失败"
-                fi
-                if [ -r "$cert" ] && [ -r "$keyfile" ]; then
-                    doctor_add anytls.certificate ok "证书与私钥路径可读"
-                else
-                    doctor_add anytls.certificate fail "证书或私钥路径不可读"
-                fi
-            elif [ "$backend" = anytls-go ]; then
-                [ -x "$(pbin anytls)" ] && doctor_add anytls.legacy ok "anytls-go legacy 二进制存在" \
-                    || doctor_add anytls.legacy fail "anytls-go legacy 二进制缺失"
-            else
-                doctor_add anytls.backend fail "AnyTLS 后端无法识别: $backend"
-            fi
-            ;;
     esac
 }
 
 pd_static_self_test() {
     local rc=0 p fn key svc dir bin transport
     register_protocols
-    for p in snell hy2 vless anytls; do
+    for p in $ALL_PROTOS; do
         key=$(pkey "$p" 2>/dev/null || true)
         svc=$(psvc "$p" 2>/dev/null || true)
         dir=$(pdir "$p" 2>/dev/null || true)
@@ -7116,7 +6581,6 @@ pd_static_self_test() {
         snell_switch_direct_mode snell_prepare_mode_config menu_snell_direct_mode \
         hy2_get_version hy2_download hy2_configure hy2_output validate_hy2_hop \
         vless_get_version vless_download vless_configure vless_output vless_test_config vless_probe_target vless_reconfigure menu_vless_edit \
-        anytls_backend anytls_get_version anytls_download anytls_configure anytls_service_args anytls_output \
         forward_change forward_runtime_load forward_compile forward_check_live menu_forwarding \
         github_release_version release_failure_hint transaction_restore retain_recovery menu_config_output \
         check_updates inspect_update menu_update_center manager_latest_version stage_protocol_binary shadowtls_installed_version \
@@ -7295,83 +6759,17 @@ menu_vless_config() {
     return 0
 }
 
-# ---- AnyTLS 配置子菜单 ----
-menu_anytls_config() {
-    local cc domain_input cert_c cert_path key_path legacy_sni_c
-    ui_page 'AnyTLS / 服务端'
-    ui_option 1 'sing-box' "$CYAN" '稳定模式（推荐）'
-    printf '      %b需要域名和有效证书%b\n' "$DIM" "$RESET"
-    ui_option 2 'anytls-go' "$CYAN" '快速模式，仅测试'
-    ui_nav
-    ui_prompt '请选择 [1]'
-    menu_choice cc "1 2 B" "1" || return $?
-    case "$cc" in
-        2) PD_OPT_ANYTLS_BACKEND="anytls-go" ;;
-        [Bb]) return 1 ;;
-        [Qq]) info "再见 👋"; exit 0 ;;
-        *) PD_OPT_ANYTLS_BACKEND="sing-box" ;;
-    esac
-
-    if [ "$PD_OPT_ANYTLS_BACKEND" = "sing-box" ]; then
-        ui_page 'AnyTLS / 域名'
-        printf '  %b每台 VPS 建议使用独立子域名\n  Cloudflare 请选择 DNS only%b\n' "$DIM" "$RESET"
-        menu_field domain_input "域名" "${PD_OPT_ANYTLS_DOMAIN:-}" validate_hostname "AnyTLS 域名" || return $?
-        PD_OPT_ANYTLS_DOMAIN="$domain_input"
-        PD_OPT_ANYTLS_SNI="$PD_OPT_ANYTLS_DOMAIN"
-        # 让配置输出默认使用该域名，而不是自动探测 IP。
-        PUBLIC_HOST="$PD_OPT_ANYTLS_DOMAIN"
-        PD_PUBLIC_HOST="$PD_OPT_ANYTLS_DOMAIN"
-
-        ui_page 'AnyTLS / 证书'
-        ui_option 1 自动 "$CYAN" '复用证书或用 certbot 申请'
-        ui_option 2 指定已有证书路径
-        ui_option 3 自签证书 "$YELLOW" 仅测试
-        ui_nav
-        ui_prompt '请选择 [1]'
-        menu_choice cert_c "1 2 3 B" "1" || return $?
-        case "$cert_c" in
-            2)
-                PD_OPT_ANYTLS_CERT_MODE="existing"
-                menu_field cert_path "fullchain.pem 路径" "" menu_existing_file || return $?
-                menu_field key_path "privkey.pem 路径" "" menu_existing_file || return $?
-                PD_OPT_ANYTLS_CERT_PATH="$cert_path"
-                PD_OPT_ANYTLS_KEY_PATH="$key_path" ;;
-            3) PD_OPT_ANYTLS_CERT_MODE="self-signed" ;;
-            *) PD_OPT_ANYTLS_CERT_MODE="auto" ;;
-        esac
-        PD_OPT_ANYTLS_PADDING="standard"
-        PD_OPT_ANYTLS_REUSE="auto"
-    else
-        ui_page 'anytls-go / 客户端 SNI'
-        ui_pair 1 '不写 SNI' 2 www.microsoft.com
-        ui_pair 3 www.apple.com 4 cloudflare.com
-        ui_nav
-        ui_prompt '请选择 [1]'
-        menu_choice legacy_sni_c "1 2 3 4 B" "1" || return $?
-        case "$legacy_sni_c" in
-            2) PD_OPT_ANYTLS_SNI="www.microsoft.com" ;;
-            3) PD_OPT_ANYTLS_SNI="www.apple.com" ;;
-            4) PD_OPT_ANYTLS_SNI="cloudflare.com" ;;
-            *) PD_OPT_ANYTLS_SNI="" ;;
-        esac
-        PD_OPT_ANYTLS_CERT_MODE="self-signed"
-        PD_OPT_ANYTLS_PADDING="standard"
-    fi
-    prompt_protocol_port anytls || return $?
-    run_write_locked install_protocol anytls || return $?
-    return 0
-}
 menu_install() {
     local cc proto
-    local -a protocols=(snell hy2 vless anytls)
+    local -a protocols
+    read -r -a protocols <<< "$ALL_PROTOS"
     ui_page '安装协议'
     ui_option 1 'Snell        ' "$CYAN" 'v4 / v5 / v6'
     ui_option 2 'Hysteria2    ' "$CYAN" 'Surge / SR'
     ui_option 3 'VLESS Reality' "$CYAN" 'TCP + Vision'
-    ui_option 4 'AnyTLS       ' "$CYAN" 'Surge / SR'
     ui_nav 返回主菜单
     ui_prompt
-    menu_choice cc "1 2 3 4 B" "" || return $?
+    menu_choice cc "1 2 3 B" "" || return $?
     proto="${protocols[$((cc - 1))]}"
     if state_installed "$proto"; then
         info "$(pname "$proto") 已安装，请从管理协议修改配置，或从更新中心升级"
@@ -7381,7 +6779,6 @@ menu_install() {
         1) menu_snell_config || return $? ;;
         2) menu_hy2_config || return $? ;;
         3) menu_vless_config || return $? ;;
-        4) menu_anytls_config || return $? ;;
         [Bb]) return 1 ;;
         [Qq]) info "再见 👋"; exit 0 ;;
         *) warn "无效选择" ;;
@@ -7567,9 +6964,9 @@ menu_manage() {
     ui_pair A 查看全部配置 E 导出配置
     ui_nav 返回主菜单
     ui_prompt
-    menu_choice cc "1 2 3 4 A a E e B" "" || return $?
+    menu_choice cc "1 2 3 A a E e B" "" || return $?
     case "$cc" in
-        [1-4])
+        [1-3])
             proto="${protocols[$((cc - 1))]}"
             state_installed "$(pkey "$proto")" || { warn "$(pname "$proto")未安装，请先从安装协议进入"; return 0; }
             if [ "$proto" = snell ]; then
@@ -7803,7 +7200,7 @@ menu_update_center() {
         ui_pair 1 重新检查 H 更新历史
         ui_nav
         ui_prompt '请选择编号，更新前会再次确认'
-        menu_choice cc "1 2 3 4 5 6 7 h H B" || return $?
+        menu_choice cc "1 2 3 4 5 6 h H B" || return $?
         case "$cc" in
             1) refresh=1 ;;
             H|h) ui_page '最近 50 次成功更新'; show_update_history 50 panel; menu_pause ;;
@@ -7877,10 +7274,10 @@ cli_dispatch() {
     local action="$1" proto="${2:-}"
     case "$action" in
         install)
-            [ -z "$proto" ] && die "用法: pd --install <snell|hy2|vless|anytls>"
+            [ -z "$proto" ] && die "用法: pd --install <snell|hy2|vless>"
+            proto=$(resolve_proto "$proto") || die "未知协议: $proto，可选: snell hy2 vless"
             check_root; detect_os; detect_arch; get_mem
             run_write_locked self_install || warn "pd 更新失败，使用缓存版本"
-            proto=$(resolve_proto "$proto") || die "未知协议: $proto，可选: snell hy2 vless anytls"
             # CLI 路径：无环境变量时重置为默认值，防止交互菜单污染
             [ -z "${PD_SNELL_MODE:-}" ] && PD_OPT_SNELL_MODE="standard"
             [ -z "${PD_HY2_HOP:-}" ] && PD_OPT_HY2_HOP=0
@@ -7889,47 +7286,41 @@ cli_dispatch() {
             [ -z "${PD_VLESS_SNI:-}" ] && PD_OPT_VLESS_SNI="${PD_OPT_VLESS_DEST%:*}"
             [ -z "${PD_VLESS_TRANSPORT:-}" ] && PD_OPT_VLESS_TRANSPORT="tcp"
             [ -z "${PD_VLESS_FP:-}" ] && PD_OPT_VLESS_FP="chrome"
-            [ -z "${PD_ANYTLS_BACKEND:-}" ] && PD_OPT_ANYTLS_BACKEND="sing-box"
-            [ -z "${PD_ANYTLS_DOMAIN:-}" ] && PD_OPT_ANYTLS_DOMAIN="${PD_PUBLIC_HOST:-}"
-            [ -z "${PD_ANYTLS_CERT_MODE:-}" ] && PD_OPT_ANYTLS_CERT_MODE="auto"
-            [ -z "${PD_ANYTLS_PADDING:-}" ] && PD_OPT_ANYTLS_PADDING="standard"
-            [ -z "${PD_ANYTLS_SNI:-}" ] && PD_OPT_ANYTLS_SNI="${PD_OPT_ANYTLS_DOMAIN:-}"
-            [ -z "${PD_ANYTLS_REUSE:-}" ] && PD_OPT_ANYTLS_REUSE="auto"
             run_write_locked install_protocol "$proto" ;;
         uninstall)
-            [ -z "$proto" ] && die "用法: pd --uninstall <snell|hy2|vless|anytls>"
+            [ -z "$proto" ] && die "用法: pd --uninstall <snell|hy2|vless>"
             check_root; detect_os
             proto=$(resolve_proto "$proto") || die "未知协议: $proto"
             run_write_locked uninstall_protocol "$proto" ;;
         upgrade)
             check_root; detect_os; detect_arch
             if [ "$proto" != shadowtls ]; then
-                proto=$(resolve_proto "$proto") || die "升级组件应为 snell、shadowtls、hy2、vless 或 anytls"
+                proto=$(resolve_proto "$proto") || die "升级组件应为 snell、shadowtls、hy2 或 vless"
             fi
             run_write_locked upgrade_protocol "$proto" ;;
         restart)
-            [ -z "$proto" ] && die "用法: pd --restart <snell|hy2|vless|anytls>"
+            [ -z "$proto" ] && die "用法: pd --restart <snell|hy2|vless>"
             check_root
             proto=$(resolve_proto "$proto") || die "未知协议: $proto"
             run_write_locked restart_service "$proto" ;;
         stop)
-            [ -z "$proto" ] && die "用法: pd --stop <snell|hy2|vless|anytls>"
+            [ -z "$proto" ] && die "用法: pd --stop <snell|hy2|vless>"
             check_root
             proto=$(resolve_proto "$proto") || die "未知协议: $proto"
             run_write_locked stop_service "$proto" ;;
         start)
-            [ -z "$proto" ] && die "用法: pd --start <snell|hy2|vless|anytls>"
+            [ -z "$proto" ] && die "用法: pd --start <snell|hy2|vless>"
             check_root
             proto=$(resolve_proto "$proto") || die "未知协议: $proto"
             run_write_locked start_service "$proto" ;;
         log)
-            [ -z "$proto" ] && die "用法: pd --log <snell|hy2|vless|anytls>"
+            [ -z "$proto" ] && die "用法: pd --log <snell|hy2|vless>"
             proto=$(resolve_proto "$proto") || die "未知协议: $proto"
             show_log "$proto" ;;
         config)
-            [ -z "$proto" ] && die "用法: pd --config <snell|hy2|vless|anytls>"
-            check_root; detect_os; detect_arch; get_ip
+            [ -z "$proto" ] && die "用法: pd --config <snell|hy2|vless>"
             proto=$(resolve_proto "$proto") || die "未知协议: $proto"
+            check_root; detect_os; detect_arch; get_ip
             show_config_only "$proto" ;;
     esac
 }
