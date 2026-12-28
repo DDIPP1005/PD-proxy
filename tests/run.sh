@@ -802,6 +802,7 @@ MOCK
     [ "$("$script" --version)" = "PD-proxy v$VERSION" ]
     output=$("$script" --help)
     grep -Fq -- '--check-update' <<< "$output"
+    grep -Fq -- '--forward-refresh' <<< "$output"
     grep -Fq 'shadowtls' <<< "$output"
     grep -Fq 'unshaped（保留加密）' <<< "$output"
     grep -Fq '[11] 迁移' <<< "$output"
@@ -2382,6 +2383,339 @@ test_hy2_config_export_uses_official_port_hopping() {
     grep -Fq '# Shadowrocket: hysteria2://secret@203.0.113.10:20000-20003?sni=www.bing.com&insecure=1#PD-HY2' <<< "$output"
 }
 
+# 本地模拟独立地址族的 nft/xtables 与 systemd。生成的启动脚本也在隔离 PATH 中运行。
+forward_stack_fixture() {
+    export PF_ROOT="$TEST_ROOT/stack-$1"
+    BASE_DIR="$PF_ROOT/pd"; SYSTEMD_DIR="$PF_ROOT/units"; STATE_FILE="$BASE_DIR/state"
+    mkdir -p "$BASE_DIR" "$SYSTEMD_DIR" "$PF_ROOT/bin"
+    printf '%s\n' 'PD-proxy owned resource' > "$BASE_DIR/.pd-proxy-owned"
+    forward_sysctl_file() { echo "$PF_ROOT/sysctl.conf"; }
+    ss() { if [ -f "$PF_ROOT/listeners" ]; then cat "$PF_ROOT/listeners"; fi; }
+    systemctl() {
+        echo "$*" >> "$PF_ROOT/actions"
+        case "$1" in
+            is-active)
+                case "$3" in pd-forward-dns.timer) [ -f "$PF_ROOT/timer" ] ;; *) [ -f "$PF_ROOT/up" ] ;; esac ;;
+            enable) if [ "$2" = --now ]; then : > "$PF_ROOT/timer"; fi ;;
+            disable) if [ "$3" = pd-forward-dns.timer ]; then rm -f "$PF_ROOT/timer"; else rm -f "$PF_ROOT/up"; fi ;;
+            reload|start)
+                if [ -f "$PF_ROOT/fail-once" ]; then rm "$PF_ROOT/fail-once"; return 1; fi
+                if [ -f "$PF_ROOT/fail" ]; then return 1; fi
+                bash "$BASE_DIR/forward/apply.sh" apply || return 1
+                : > "$PF_ROOT/up" ;;
+            daemon-reload) ;;
+            *) return 1 ;;
+        esac
+    }
+    cat > "$PF_ROOT/bin/nft" <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+case "$*" in
+    'list tables')
+        for family in ip ip6; do
+            if [ -s "$PF_ROOT/$family.table" ]; then echo "table $family pd_port_forward"; fi
+        done ;;
+    '-a list table '*|'list table '*)
+        if [ "$1" = -a ]; then shift; fi
+        [ -s "$PF_ROOT/$3.table" ] || exit 1
+        cat "$PF_ROOT/$3.table" ;;
+    '-c -f -') cat >/dev/null; [ ! -e "$PF_ROOT/bad-nft" ] ;;
+    '-f -')
+        cat > "$PF_ROOT/batch"
+        for family in ip ip6; do
+            if grep -Fxq "delete table $family pd_port_forward" "$PF_ROOT/batch"; then rm -f "$PF_ROOT/$family.table"; fi
+            if grep -Fxq "table $family pd_port_forward {" "$PF_ROOT/batch"; then
+                sed -n "/^table $family pd_port_forward {/,/^}/p" "$PF_ROOT/batch" | sed 's/counter accept/counter packets 2 bytes 300 accept/' > "$PF_ROOT/$family.table"
+            fi
+        done ;;
+    *) exit 2 ;;
+esac
+MOCK
+    cat > "$PF_ROOT/bin/xt" <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+case "${0##*/}" in ip6*) out="$PF_ROOT/v6" ;; *) out="$PF_ROOT/v4" ;; esac
+case "$1" in
+    --noflush)
+        cat > "$out.in"
+        if [ "${2:-}" = --test ]; then exit 0; fi
+        grep -Fxq ':PD_PORT_FORWARD - [0:0]' "$out.in"
+        grep -q -e '^-I FORWARD 1 ' "$out.in" || grep -q -e '^-A FORWARD ' "$out"
+        {
+            echo '-N PD_PORT_FORWARD'
+            echo '-A FORWARD -m comment --comment PD-proxy:forward-jump -j PD_PORT_FORWARD'
+            grep '^-A PD_PORT_FORWARD ' "$out.in"
+        } > "$out" ;;
+    -S) if [ -f "$out" ]; then cat "$out"; fi ;;
+    -D|-F) [ -f "$out" ] ;;
+    -X) rm -f "$out" ;;
+    *) exit 2 ;;
+esac
+MOCK
+    local tool
+    for tool in iptables ip6tables iptables-restore ip6tables-restore; do ln -s xt "$PF_ROOT/bin/$tool"; done
+    cat > "$PF_ROOT/bin/sysctl" <<'MOCK'
+#!/usr/bin/env bash
+if [ "$1" = -n ]; then
+    if [ -e "$PF_ROOT/ra" ] && [ "$2" = net.ipv6.conf.all.forwarding ]; then echo 0; else echo 1; fi
+else echo write >> "$PF_ROOT/sysctl-writes"; fi
+MOCK
+    cat > "$PF_ROOT/bin/ip" <<'MOCK'
+#!/usr/bin/env bash
+case "$*" in
+    '-6 -o addr show scope global') echo 'inet6 2001:db8::1/64' ;;
+    '-6 route show default') echo 'default via fe80::1 dev eth0 proto ra' ;;
+    *'route get '*) echo "$4 via fixture dev eth0" ;;
+    *) exit 1 ;;
+esac
+MOCK
+    chmod +x "$PF_ROOT/bin/"*
+    export PATH="$PF_ROOT/bin:$PATH"
+    timeout() {
+        [ "$2" = getent ] || return 1
+        case "$3" in ahostsv4) cat "$PF_ROOT/dns4" ;; ahostsv6) cat "$PF_ROOT/dns6" ;; *) return 1 ;; esac
+    }
+    echo '198.51.100.9 STREAM' > "$PF_ROOT/dns4"
+    echo '2001:db8::9 STREAM' > "$PF_ROOT/dns6"
+}
+
+test_forward_stack_lifecycle() {
+    forward_stack_fixture mixed
+    local dir="$BASE_DIR/forward" line
+    forward_change add "" "" sample both 20000-20002 node.example.org 30000-30002 dual >/dev/null
+    forward_runtime_status | grep -q 规则已核对
+    grep -Fq 'tcp dport 20001 dnat to 198.51.100.9:30001' "$PF_ROOT/ip.table"
+    grep -Fq 'udp dport 20002 dnat to [2001:db8::9]:30002' "$PF_ROOT/ip6.table"
+    grep -Fq -- '--ctorigdstport 20000:20002' "$PF_ROOT/v6"
+    [ "$(forward_traffic)" = 'pf0001 2400' ]
+    [ -f "$PF_ROOT/timer" ]
+    line=$(forward_rule_line pf0001)
+    forward_change toggle pf0001 "$line" >/dev/null
+    [ ! -s "$dir/active" ]
+    [ ! -e "$PF_ROOT/timer" ]
+    [ ! -s "$PF_ROOT/ip6.table" ]
+    if forward_change delete pf0001 "$line" >/dev/null 2>&1; then return 1; fi
+    forward_change toggle pf0001 "$(forward_rule_line pf0001)" >/dev/null
+    forward_change modify pf0001 "$(forward_rule_line pf0001)" demo udp 20000-20002 2001:db8::2 443 6 >/dev/null
+    grep -Fq 'udp dport 20000-20002 dnat to [2001:db8::2]:443' "$PF_ROOT/ip6.table"
+    [ ! -s "$PF_ROOT/ip.table" ]
+    [ ! -e "$PF_ROOT/timer" ]
+    forward_change delete pf0001 "$(forward_rule_line pf0001)" >/dev/null
+    [ ! -e "$dir" ]
+    [ ! -s "$PF_ROOT/ip6.table" ]
+    if grep -q restart "$PF_ROOT/actions"; then return 1; fi
+}
+
+test_forward_boot_from_cached_addresses() {
+    forward_stack_fixture boot
+    local dir="$BASE_DIR/forward"
+    forward_change add "" "" boot both 24000-24002 node.example.org 443 dual >/dev/null
+    grep -Fxq "ExecStart=$dir/apply.sh apply" "$SYSTEMD_DIR/pd-port-forward.service"
+    grep -Fxq "ExecReload=$dir/apply.sh apply" "$SYSTEMD_DIR/pd-port-forward.service"
+    grep -Fxq "ExecStart=$BASE_DIR/install.sh --forward-refresh" "$SYSTEMD_DIR/pd-forward-dns.service"
+    grep -Fxq 'OnUnitActiveSec=5min' "$SYSTEMD_DIR/pd-forward-dns.timer"
+    # 模拟开机时网络已有路由、DNS 尚不可用，只允许读取上次已确认的映射。
+    bash "$dir/apply.sh" remove
+    [ ! -s "$PF_ROOT/ip.table" ] && [ ! -s "$PF_ROOT/ip6.table" ] || return 1
+    : > "$PF_ROOT/dns4"; : > "$PF_ROOT/dns6"
+    printf '%s\n' '#!/usr/bin/env bash' 'echo lookup > "$PF_ROOT/unexpected-lookup"' 'exit 1' > "$PF_ROOT/bin/getent"
+    chmod +x "$PF_ROOT/bin/getent"
+    bash "$dir/apply.sh" apply
+    [ ! -e "$PF_ROOT/unexpected-lookup" ]
+    forward_check_live "$dir"
+    grep -Fq '198.51.100.9:443' "$PF_ROOT/ip.table"
+    grep -Fq '[2001:db8::9]:443' "$PF_ROOT/ip6.table"
+    if forward_change refresh "" >/dev/null 2>&1; then return 1; fi
+    forward_check_live "$dir"
+}
+
+test_forward_refresh_dns() {
+    forward_stack_fixture dns
+    local dir="$BASE_DIR/forward"
+    forward_change add "" "" domain tcp 443 node.example.org 8443 dual >/dev/null
+    cp "$dir/active" "$PF_ROOT/original"
+    : > "$PF_ROOT/actions"
+    printf '198.51.100.10 STREAM\n198.51.100.9 STREAM\n' > "$PF_ROOT/dns4"
+    forward_change refresh ""
+    [ ! -s "$PF_ROOT/actions" ]
+    echo '198.51.100.10 STREAM' > "$PF_ROOT/dns4"
+    : > "$PF_ROOT/dns6"
+    if forward_change refresh "" >/dev/null 2>&1; then return 1; fi
+    cmp -s "$dir/active" "$PF_ROOT/original"
+    [ ! -s "$PF_ROOT/actions" ]
+    echo '2001:db8::10 STREAM' > "$PF_ROOT/dns6"
+    forward_change refresh ""
+    grep -Fq '198.51.100.10:8443' "$PF_ROOT/ip.table"
+    grep -Fq '[2001:db8::10]:8443' "$PF_ROOT/ip6.table"
+    [ "$(grep -c '^reload ' "$PF_ROOT/actions")" = 1 ]
+    echo '127.0.0.1 STREAM' > "$PF_ROOT/dns4"
+    if forward_change refresh "" >/dev/null 2>&1; then return 1; fi
+    grep -Fq '198.51.100.10:8443' "$PF_ROOT/ip.table"
+}
+
+test_forward_recovery() {
+    forward_stack_fixture rollback
+    local line backup
+    forward_change add "" "" demo tcp 443 198.51.100.1 8443 4 >/dev/null
+    line=$(forward_rule_line pf0001)
+    : > "$PF_ROOT/fail-once"
+    if forward_change delete pf0001 incorrect >/dev/null 2>&1; then return 1; fi
+    if forward_change modify pf0001 "$line" demo tcp 444 198.51.100.2 8443 4 >/dev/null 2>&1; then return 1; fi
+    [ "$(forward_rule_line pf0001)" = "$line" ]
+    forward_check_live "$BASE_DIR/forward"
+    : > "$PF_ROOT/fail"
+    if forward_change toggle pf0001 "$line" > "$PF_ROOT/message" 2>&1; then return 1; fi
+    grep -Fq '已保留备份' "$PF_ROOT/message"
+    cleanup_tmpfiles_from 0
+    backup=$(find "$BASE_DIR" -name '.recovery-*' -type d)
+    [ -d "$backup" ]
+    [ "$(cat "$backup/rules")" = "$line" ]
+    [ -s "$backup/active" ]
+}
+
+test_forward_status_drift_and_ra() {
+    forward_stack_fixture status
+    forward_change add "" "" one tcp 12000 198.51.100.1 443 4 >/dev/null
+    : > "$PF_ROOT/ra"
+    if forward_change add "" "" two udp 12001 2001:db8::1 443 6 >/dev/null 2>&1; then return 1; fi
+    [ ! -e "$PF_ROOT/sysctl-writes" ]
+    forward_check_live "$BASE_DIR/forward"
+    sed -i.bak '/dnat to/d' "$PF_ROOT/ip.table"
+    if forward_runtime_status >/dev/null; then return 1; fi
+    forward_change repair "" >/dev/null
+    forward_check_live "$BASE_DIR/forward"
+    sed -i.bak 's/--dport 443/--dport 8443/' "$PF_ROOT/v4"
+    if forward_runtime_status >/dev/null; then return 1; fi
+    mv "$PF_ROOT/v4.bak" "$PF_ROOT/v4"
+    : > "$PF_ROOT/ip.table"
+    if forward_runtime_status >/dev/null; then return 1; fi
+}
+
+test_forward_incremental_nft() {
+    local base="$TEST_ROOT/delta" batch
+    mkdir -p "$base"
+    cat > "$base/old" <<'DATA'
+pf0001|4|tcp|3000|198.51.100.1|443|198.51.100.1
+pf0002|4|udp|4100-4102|198.51.100.2|4200-4202|198.51.100.2
+DATA
+    forward_render_nft "$base/old" > "$base/old.nft"
+    _PF_NFT4=$(awk '/ comment / {sub(/counter accept/,"counter packets 6 bytes 44 accept"); $0=$0 " # handle " ++h} {print}' "$base/old.nft")
+    _PF_NFT6=""
+    [ -z "$(forward_nft_batch "$base/old.nft")" ]
+    sed 's/198.51.100.1|443/198.51.100.1|8443/' "$base/old" > "$base/changed"
+    forward_render_nft "$base/changed" > "$base/new.nft"
+    batch=$(forward_nft_batch "$base/new.nft")
+    [ "$(grep -c '^delete rule ' <<< "$batch")" = 4 ]
+    [ "$(grep -c '^add rule ' <<< "$batch")" = 4 ]
+    if grep -Eq 'pf0002|delete table|flush' <<< "$batch"; then return 1; fi
+    grep -Fq 'dnat to 198.51.100.1:8443' <<< "$batch"
+}
+
+test_forward_ranges_and_conflicts() {
+    forward_stack_fixture ranges
+    local rules="$BASE_DIR/forward/rules" spec
+    mkdir -p "$BASE_DIR/forward"
+    printf 'pf0001|0|both|12000-12010|198.51.100.2|443|demo|4\n' > "$rules"
+    forward_validate_rules_file
+    forward_port_range_conflict 11999 12000
+    state_port_range_conflict 12005 12005
+    if forward_port_range_conflict 12011 12012; then return 1; fi
+    get_all_ports | grep -Fx 12008 >/dev/null
+    for spec in 0 01 65536 5-4 2-2 1-65536 1-2-3 -5; do
+        if forward_ports "$spec" 2>/dev/null; then return 1; fi
+    done
+    if forward_port_pair 1000-1010 2000-2009 2>/dev/null; then return 1; fi
+    printf 'pf0002|1|tcp|12010|198.51.100.1|443|other\n' >> "$rules"
+    if forward_validate_rules_file 2>/dev/null; then return 1; fi
+    printf 'pf0002|1|tcp|12010-12020|198.51.100.1|443|other|4\n' > "$rules"
+    echo 'udp UNCONN 0 0 0.0.0.0:12014 0.0.0.0:*' > "$PF_ROOT/listeners"
+    if forward_check_ports "$rules" 2>/dev/null; then return 1; fi
+    : > "$PF_ROOT/listeners"
+    printf 'hy2 port=12019 hop=4 status=installed\n' > "$STATE_FILE"
+    if forward_check_ports "$rules" 2>/dev/null; then return 1; fi
+}
+
+test_forward_legacy_conversion() {
+    forward_stack_fixture legacy
+    forward_prepare_dir
+    local rules="$BASE_DIR/forward/rules"
+    echo 'pf0001|1|tcp|20001|198.51.100.10|443|legacy' > "$rules"
+    cp "$rules" "$PF_ROOT/original"
+    forward_change repair "" >/dev/null
+    cmp -s "$rules" "$PF_ROOT/original"
+    forward_check_live "$BASE_DIR/forward"
+    grep -Fq 'dnat to 198.51.100.10:443' "$PF_ROOT/ip.table"
+    if grep -Eq '^restart|^stop' "$PF_ROOT/actions"; then return 1; fi
+    echo '# changed' >> "$BASE_DIR/forward/rules.nft"
+    if bash "$BASE_DIR/forward/apply.sh" apply >/dev/null 2>&1; then return 1; fi
+}
+
+test_forward_family_input() {
+    local bad
+    for bad in 127.0.0.1 01.1.1.1 999.0.0.0 :: ::1 ::ffff:7f00:1 fe80::1 ff02::1 '-bad.example' 'a..example' 'a.example:443' 'host/' 'a.b|evil'; do
+        if forward_validate_host "$bad" 2>/dev/null; then return 1; fi
+    done
+    [ "$(forward_compact6 2001:0DB8:0000:0000:0000:0000:0000:0001)" = 2001:db8::1 ]
+    [ "$(forward_compact6 2001:db8::)" = 2001:db8:: ]
+    forward_validate_host fd00::1
+    if forward_dns_safe 6 fd00::1; then return 1; fi
+    if forward_dns_safe 4 169.254.169.254; then return 1; fi
+    menu_forward_prompt_fields >/dev/null 2>&1 <<< $'demo\n3\n20000-20002\nnode.example.org\n3\n30000-30001\n30000-30002'
+    [ "$PF_FAMILY" = dual ]
+    [ "$PF_TARGET_PORT" = 30000-30002 ]
+}
+
+test_forward_foreign_v6() {
+    forward_stack_fixture foreign
+    forward_prepare_dir
+    printf '%s\n' '-N PD_PORT_FORWARD' '-A PD_PORT_FORWARD -j DROP' > "$PF_ROOT/v6"
+    if forward_change add "" "" test tcp 443 198.51.100.1 433 4 >/dev/null 2>&1; then return 1; fi
+    grep -Fxq -- '-A PD_PORT_FORWARD -j DROP' "$PF_ROOT/v6"
+    [ ! -e "$PF_ROOT/actions" ]
+    [ ! -s "$BASE_DIR/forward/rules" ]
+}
+
+test_forward_numeric_menu_and_probe() {
+    local BASE_DIR="$TEST_ROOT/panel-forward" trace="$TEST_ROOT/trace-forward" output
+    mkdir -p "$BASE_DIR/forward"
+    echo 'pf0037|1|both|4001|198.51.100.1|443|demo' > "$BASE_DIR/forward/rules"
+    printf 'pf0037|4|tcp|4001|198.51.100.1|443|198.51.100.1\npf0037|4|udp|4001|198.51.100.1|443|198.51.100.1\n' > "$BASE_DIR/forward/active"
+    forward_runtime_status() { echo fixture; }
+    forward_traffic() { echo 'pf0037 2048'; }
+    forward_check_live() { :; }
+    menu_pause() { :; }
+    timeout() { echo mock >> "$trace"; }
+    run_write_locked() { echo "$1 $2 $3" >> "$trace"; }
+    output=$(menu_forwarding <<< $'1\n4\n1\n2\nB')
+    grep -Fq '2.0 KiB' <<< "$output"
+    grep -Fq 'UDP 请使用真实客户端' <<< "$output"
+    [ "$(cat "$trace")" = $'mock\nforward_change toggle pf0037' ]
+}
+
+test_forward_guard_unknown_files() {
+    forward_stack_fixture unknown
+    forward_change add "" "" demo tcp 12000 198.51.100.1 443 4 >/dev/null
+    printf original > "$BASE_DIR/forward/unrelated"
+    : > "$PF_ROOT/actions"
+    if forward_change delete pf0001 "$(forward_rule_line pf0001)" >/dev/null 2>&1; then return 1; fi
+    [ "$(cat "$BASE_DIR/forward/unrelated")" = original ]
+    [ ! -s "$PF_ROOT/actions" ]
+    [ -f "$BASE_DIR/forward/.pd-proxy-owned" ]
+    forward_check_live "$BASE_DIR/forward"
+}
+
+test_forward_local_and_dual_guards() {
+    forward_stack_fixture address
+    ip() { echo 'local 198.51.100.1 dev lo src 198.51.100.1'; }
+    if forward_change add "" "" loop tcp 12000 198.51.100.1 443 4 >/dev/null 2>&1; then return 1; fi
+    unset -f ip
+    echo 'fd00::1 STREAM' > "$PF_ROOT/dns6"
+    if forward_change add "" "" dual both 19000-19002 node.example.org 443 dual >/dev/null 2>&1; then return 1; fi
+    [ ! -e "$PF_ROOT/actions" ]
+    [ ! -s "$BASE_DIR/forward/rules" ]
+    [ ! -e "$PF_ROOT/ip.table" ]
+}
+
 test_forward_rules_generate_owned_dnat_and_masquerade() {
     local dir="$TEST_ROOT/forward-core" rules nft
     mkdir -p "$dir"
@@ -2403,13 +2737,14 @@ test_forward_rules_generate_owned_dnat_and_masquerade() {
     rules=$(forward_rules_file)
     printf '%s\n' 'pf0001|1|both|12000|198.51.100.20|443|demo' > "$rules"
     forward_validate_rules_file
-    forward_generate_nft
+    forward_compile "$rules" /dev/null restore > "$dir/active"
+    forward_render_nft "$dir/active" > "$dir/rules.nft"
     nft=$(forward_nft_file)
     grep -Fq 'table ip pd_port_forward' "$nft"
     grep -Fq 'tcp dport 12000 dnat to 198.51.100.20:443 comment "PD-proxy:pf0001"' "$nft"
     grep -Fq 'udp dport 12000 dnat to 198.51.100.20:443 comment "PD-proxy:pf0001"' "$nft"
-    grep -Fq 'tcp dport 443 masquerade comment "PD-proxy:pf0001"' "$nft"
-    grep -Fq 'udp dport 443 masquerade comment "PD-proxy:pf0001"' "$nft"
+    grep -Fq 'tcp dport 443 ct original proto-dst 12000 masquerade comment "PD-proxy:pf0001"' "$nft"
+    grep -Fq 'udp dport 443 ct original proto-dst 12000 masquerade comment "PD-proxy:pf0001"' "$nft"
 }
 
 
@@ -2446,6 +2781,8 @@ forward_runtime_fixture() {
     printf '%s\n' 'PD-proxy owned resource' > "$dir/.pd-proxy-owned"
     : > "$dir/rules"
     forward_dir() { echo "$PF_TEST_DIR"; }
+    : > "$dir/active"
+    echo '# PD-proxy owned resource' > "$dir/rules.nft"
     forward_generate_apply_script
     cat > "$dir/table" <<'TABLE'
 table ip pd_port_forward {
@@ -2466,7 +2803,7 @@ TABLE
 #!/usr/bin/env bash
 case "$*" in
  'list tables') [ ! -e "$PF_TEST_DIR/query-fail" ] || exit 1; echo 'table ip pd_port_forward' ;;
- 'list table ip pd_port_forward') cat "$PF_TEST_DIR/table" ;;
+ '-a list table ip pd_port_forward') cat "$PF_TEST_DIR/table" ;;
  *) echo nft-mutation >> "$PF_TEST_DIR/mutations"; [ ! -e "$PF_TEST_DIR/delete-fail" ] ;;
 esac
 MOCK
@@ -2478,7 +2815,8 @@ case "$1" in
  *) echo iptables-mutation >> "$PF_TEST_DIR/mutations" ;;
 esac
 MOCK
-    chmod +x "$mock/nft" "$mock/iptables"
+    printf '%s\n' '#!/usr/bin/env bash' '[ "$1" = -S ]' > "$mock/ip6tables"
+    chmod +x "$mock/nft" "$mock/iptables" "$mock/ip6tables"
     export PATH="$mock:$PATH"
 }
 
@@ -2777,6 +3115,7 @@ test_forward_display_separates_enabled_and_runtime() {
     printf 'pf0001|1|tcp|12000|198.51.100.20|443|demo\n' > "$UI_RULE_PATH"
     forward_rules_file() { echo "$UI_RULE_PATH"; }
     forward_runtime_status() { echo '需修复'; return 1; }
+    forward_traffic() { :; }
     output=$(forward_show_rules)
     grep -q '需修复' <<< "$output"
     grep -q '已启用' <<< "$output"
@@ -2938,6 +3277,19 @@ run_test "write lock reports release failure after a successful operation" test_
 run_test "AnyTLS emits Surge Proxy = anytls" test_anytls_surge_output
 run_test "HY2 Surge port hopping uses the official parameter" test_hy2_surge_port_hopping_uses_official_parameter
 run_test "HY2 config/export uses the official port hopping parameter" test_hy2_config_export_uses_official_port_hopping
+run_test "port forwarding stack lifecycle" test_forward_stack_lifecycle
+run_test "port forwarding starts from cached dual-stack targets without DNS" test_forward_boot_from_cached_addresses
+run_test "port forwarding refresh dns" test_forward_refresh_dns
+run_test "port forwarding recovery" test_forward_recovery
+run_test "port forwarding status drift and ra" test_forward_status_drift_and_ra
+run_test "port forwarding incremental nft" test_forward_incremental_nft
+run_test "port forwarding ranges and conflicts" test_forward_ranges_and_conflicts
+run_test "port forwarding legacy conversion" test_forward_legacy_conversion
+run_test "port forwarding family input" test_forward_family_input
+run_test "port forwarding foreign v6" test_forward_foreign_v6
+run_test "port forwarding numeric menu and probe" test_forward_numeric_menu_and_probe
+run_test "port forwarding guard unknown files" test_forward_guard_unknown_files
+run_test "port forwarding local and dual guards" test_forward_local_and_dual_guards
 run_test "port forwarding generates owned DNAT and masquerade rules" test_forward_rules_generate_owned_dnat_and_masquerade
 run_test "IPv6-only outputs use bare Surge hosts and bracketed URI hosts" test_ipv6_only_protocol_outputs
 run_test "dual-stack output keeps one primary and one IPv6 addition" test_dual_stack_output_is_not_duplicated

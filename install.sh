@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-# PD-proxy — 多协议代理一键部署脚本 v4.2.6
+# PD-proxy — 多协议代理一键部署脚本 v4.2.7
 # 协议: Snell v4/v5/v6（ShadowTLS 可选）| Hysteria2 | VLESS Reality | AnyTLS
 # 仓库: https://github.com/DDIPP1005/PD-proxy
 # ============================================================
@@ -13,7 +13,7 @@ umask 077
 # bash 4.0+ 必需（关联数组）
 [ "${BASH_VERSINFO[0]:-0}" -ge 4 ] || { echo "需要 Bash 4.0+（Debian/Ubuntu 默认满足；macOS /bin/bash 3.2 不支持），当前: ${BASH_VERSION:-unknown}" >&2; exit 1; }
 
-VERSION="4.2.6"
+VERSION="4.2.7"
 DEFAULT_SCRIPT_URL="https://raw.githubusercontent.com/DDIPP1005/PD-proxy/main/install.sh"
 SCRIPT_URL="${PD_SCRIPT_URL:-$DEFAULT_SCRIPT_URL}"
 _PD_SCRIPT_SOURCE="${BASH_SOURCE[0]}"
@@ -50,7 +50,8 @@ PD-proxy v${VERSION} — 多协议代理一键部署
   pd --update              只更新管理脚本，代理服务继续运行
   pd --remove-all [--yes]  卸载全部
   pd --self-test          只读静态自检（上线前建议运行）
-  交互菜单 → 端口转发     IPv4 单端口 TCP / UDP / TCP+UDP
+  交互菜单 → 端口转发     IPv4 / IPv6 / 域名，单端口或端口段，TCP / UDP / TCP+UDP
+  pd --forward-refresh     仅刷新转发目标域名（需要 root）
   交互菜单 → 更新中心     查看版本、确认升级、查看更新历史
   终端自动适配宽度，NO_COLOR=1 可关闭颜色
 
@@ -357,7 +358,7 @@ write_lock_release() {
 write_worker_operation_allowed() {
     case "$1" in
         snell_migrate_shadowtls_mode|snell_switch_direct_mode) return 0 ;;
-        self_install|install_protocol|uninstall_protocol|upgrade_protocol|restart_service|stop_service|start_service|run_export|enable_bbr|enable_bbrv3_kernel|remove_all|snell_enable_shadowtls|snell_disable_shadowtls|snell_reconfigure_shadowtls|forward_add_rule|forward_update_rule|forward_set_rule_enabled|forward_delete_rule|forward_repair_rules|forward_remove_all)
+        self_install|install_protocol|uninstall_protocol|upgrade_protocol|restart_service|stop_service|start_service|run_export|enable_bbr|enable_bbrv3_kernel|remove_all|snell_enable_shadowtls|snell_disable_shadowtls|snell_reconfigure_shadowtls|forward_change|forward_remove_all)
             return 0 ;;
         *) [ "${_PD_WRITE_TEST_MODE:-${PD_TEST_MODE:-0}}" = 1 ] ;;
     esac
@@ -2126,7 +2127,7 @@ get_all_ports() {
         ' "$STATE_FILE"
     fi
     if declare -F forward_rules_file >/dev/null 2>&1 && [ -f "$(forward_rules_file)" ]; then
-        awk -F'|' 'NF && $4 ~ /^[0-9]+$/ { print $4 }' "$(forward_rules_file)"
+        awk -F'|' 'NF && $4 ~ /^[0-9]+(-[0-9]+)?$/ { n=split($4,a,"-"); if(a[1]>=1 && a[n]<=65535) for(i=a[1]+0;i<=a[n];i++) print i }' "$(forward_rules_file)"
     fi
 }
 
@@ -2151,7 +2152,7 @@ state_port_range_conflict() {
     ' "$STATE_FILE"; then
         return 0
     fi
-    if declare -F forward_port_range_conflict >/dev/null 2>&1 \
+    if [ "${4:-}" != protocols ] && declare -F forward_port_range_conflict >/dev/null 2>&1 \
         && forward_port_range_conflict "$start" "$end" "$exclude_key"; then
         return 0
     fi
@@ -5643,34 +5644,58 @@ self_install() {
 }
 
 # ============================================================
-# IPv4 单端口转发（nftables DNAT/MASQUERADE）
+# IPv4 / IPv6 端口转发。旧规则的七列不变，第八列指定域名解析族。
 # ============================================================
 
 forward_dir()        { printf '%s/forward' "$BASE_DIR"; }
 forward_rules_file() { printf '%s/rules' "$(forward_dir)"; }
-forward_nft_file()   { printf '%s/rules.nft' "$(forward_dir)"; }
 forward_apply_file() { printf '%s/apply.sh' "$(forward_dir)"; }
 forward_unit_file()  { printf '%s/pd-port-forward.service' "$SYSTEMD_DIR"; }
 forward_sysctl_file(){ printf '%s' /etc/sysctl.d/99-pd-port-forward.conf; }
 
 forward_validate_ipv4() {
-    local value="$1" a b c d
-    [[ "$value" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || { err "目标必须是固定 IPv4 地址"; return 1; }
-    IFS=. read -r a b c d <<< "$value"
-    for a in "$a" "$b" "$c" "$d"; do
-        [ "$a" -ge 0 ] 2>/dev/null && [ "$a" -le 255 ] || { err "IPv4 地址无效: $value"; return 1; }
+    valid_ipv4 "$1" || return 1
+    [[ "$1" != 0.* && "$1" != 127.* && "$1" != 169.254.* && ! "$1" =~ (^|\.)0[0-9] && "${1%%.*}" -lt 224 ]] || return 1
+}
+
+forward_validate_ipv6() {
+    # 仅全局单播和 ULA；拒绝回环、链路本地、组播和 IPv4 映射地址。
+    valid_ipv6 "$1" && [[ "$1" =~ ^([23][0-9a-fA-F]{3}|[fF][cCdD][0-9a-fA-F]{2}): ]]
+}
+
+forward_is_domain() {
+    local host="$1" label
+    local -a labels
+    [[ "${#host}" -le 253 && "$host" == *.* && "$host" != .* && "$host" != *. &&
+        "$host" != *..* && "$host" =~ ^[A-Za-z0-9.-]+$ && "${host##*.}" =~ [A-Za-z] ]] || return 1
+    IFS=. read -r -a labels <<< "$host"
+    for label in "${labels[@]}"; do
+        [[ "${#label}" -le 63 && "$label" != -* && "$label" != *- ]] || return 1
     done
-    case "$value" in
-        0.*|127.*|224.*|225.*|226.*|227.*|228.*|229.*|230.*|231.*|232.*|233.*|234.*|235.*|236.*|237.*|238.*|239.*|24[0-9].*|25[0-5].*)
-            err "拒绝回环、未指定、组播或保留目标地址: $value"; return 1 ;;
-    esac
+}
+
+forward_validate_host() {
+    forward_validate_ipv4 "$1" || forward_validate_ipv6 "$1" || forward_is_domain "$1" ||
+        { err "请输入有效 IPv4、IPv6（不带方括号）或完整域名"; return 1; }
+}
+
+forward_ports() {
+    local spec="$1" first="${1%-*}" last="${1##*-}"
+    [[ "$spec" =~ ^[1-9][0-9]{0,4}(-[1-9][0-9]{0,4})?$ ]] &&
+        { [ "$spec" = "$first" ] || [ "$first" -lt "$last" ]; } && [ "$last" -le 65535 ] ||
+        { err "端口应为 1–65535 或连续范围，例如 20000-20100"; return 1; }
+}
+
+forward_port_pair() {
+    forward_ports "$1" && forward_ports "$2" || return 1
+    local width=$((${1##*-} - ${1%-*})) dest=$((${2##*-} - ${2%-*}))
+    [ "$dest" = 0 ] || [ "$width" = "$dest" ] ||
+        { err "目标须为单端口或与入口等长的端口段"; return 1; }
 }
 
 forward_validate_name() {
-    local value="$1"
-    [ -n "$value" ] || { err "转发名称不能为空"; return 1; }
-    [ "${#value}" -le 40 ] || { err "转发名称最多 40 个字符"; return 1; }
-    case "$value" in *'|'*|*$'\t'*|*$'\n'*|*$'\r'*) err "转发名称不能包含竖线或控制字符"; return 1 ;; esac
+    [[ -n "$1" && "${#1}" -le 40 && "$1" != *'|'* && ! "$1" =~ [[:cntrl:]] ]] ||
+        { err "名称须为 1–40 个字符，不能包含竖线或控制字符"; return 1; }
 }
 
 forward_validate_proto() {
@@ -5678,7 +5703,95 @@ forward_validate_proto() {
 }
 
 forward_validate_id() {
-    [[ "$1" =~ ^pf[0-9]{4}$ ]] || { err "转发编号无效: $1"; return 1; }
+    [[ "$1" =~ ^pf[0-9]{4}$ ]] || { err "转发编号无效"; return 1; }
+}
+
+forward_validate_family() {
+    case "$2" in
+        4) forward_validate_ipv4 "$1" || forward_is_domain "$1" ;;
+        6) forward_validate_ipv6 "$1" || forward_is_domain "$1" ;;
+        dual) forward_is_domain "$1" ;;
+        *) return 1 ;;
+    esac
+}
+
+# 只允许显式 IP 使用私网地址。域名变化不得把公网入口指向内网或本机。
+forward_dns_safe() {
+    if [ "$1" = 6 ]; then
+        forward_validate_ipv6 "$2" && [[ "$2" = [23]* ]]
+    else
+        forward_validate_ipv4 "$2" || return 1
+        case "$2" in 10.*|169.254.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 1 ;; esac
+    fi
+}
+
+forward_resolve() {
+    local host="$1" family="$2" previous="${3:-}" answers ip rest first=""
+    answers=$(timeout 6 getent "ahostsv$family" "$host") || return 1
+    while read -r ip rest; do
+        forward_dns_safe "$family" "$ip" || continue
+        [ -n "$first" ] || first="$ip"
+        if [ "$ip" = "$previous" ]; then first="$ip"; break; fi
+    done <<< "$answers"
+    [ -n "$first" ] || return 1
+    printf '%s\n' "$first"
+}
+
+# 与 nft 的 IPv6 输出统一为小写、最长连续零段压缩格式。
+forward_compact6() {
+    awk -v ip="$1" 'BEGIN {
+        n=split(tolower(ip),s,"::")
+        l=split(s[1],a,":"); r=split(s[2],b,":")
+        for(i=1;i<=8;i++) {
+            x=(i<=l?a[i]:(i>8-r?b[i-8+r]:"0"))
+            sub(/^0+/,"",x); v[i]=(x==""?"0":x)
+            run=(v[i]=="0"?run+1:0)
+            if(run>1 && run>best){best=run; start=i-run+1}
+        }
+        for(i=1;i<=8;i++){
+            if(i==start){out=out "::"; i+=best-1; continue}
+            out=out (i>1 && substr(out,length(out),1)!=":"?":":"") v[i]
+        }
+        print out
+    }'
+}
+
+forward_route_check() {
+    local route
+    route=$(ip "-$1" route get "$2" 2>/dev/null) || { err "目标 IPv$1 无路由"; return 1; }
+    case "$route" in ''|local\ *|broadcast\ *|unreachable\ *|*" dev lo "*) err "拒绝指向本机或不可达的转发目标"; return 1 ;; esac
+}
+
+# active 保存上次成功的解析结果。域名解析和 nft 预检完成前不改运行态。
+forward_compile() {
+    local rules="$1" old="$2" mode="$3" id enabled proto listen host dest name family af addr last transport
+    while IFS='|' read -r id enabled proto listen host dest name family; do
+        [ "$enabled" = 1 ] || continue
+        family="${family:-4}"
+        for af in 4 6; do
+            [ "$family" = dual ] || [ "$family" = "$af" ] || continue
+            addr="$host"
+            if forward_is_domain "$host"; then
+                last=""
+                if [ -f "$old" ]; then
+                    last=$(awk -F'|' -v key="$id" -v af="$af" -v host="$host" '$1==key && $2==af && $7==host {print $5; exit}' "$old") || return 1
+                fi
+                if [ "$mode" = restore ] || { [ "$mode" = edit ] && [ -n "$last" ]; }; then
+                    addr="$last"
+                else
+                    addr=$(forward_resolve "$host" "$af" "$last") ||
+                        { err "$id 域名 IPv$af 解析失败，保留原规则"; return 1; }
+                fi
+                forward_dns_safe "$af" "$addr" || { err "$id 无有效的 IPv$af 缓存"; return 1; }
+            fi
+            if [ "$af" = 6 ]; then addr=$(forward_compact6 "$addr") || return 1; fi
+            if [ "$mode" != restore ]; then forward_route_check "$af" "$addr" || return 1; fi
+            for transport in tcp udp; do
+                [ "$proto" = both ] || [ "$proto" = "$transport" ] || continue
+                printf '%s|%s|%s|%s|%s|%s|%s\n' "$id" "$af" "$transport" "$listen" "$addr" "$dest" "$host" || return 1
+            done
+        done
+    done < "$rules"
 }
 
 forward_prepare_dir() {
@@ -5702,67 +5815,87 @@ forward_prepare_dir() {
     fi
 }
 
-# Read all resources before any deletion. Unknown output/query failure fails closed.
+# CLI、开机脚本和删除路径共用所有权检查。两个地址族均通过后才能写入。
 forward_runtime_guard() {
-    local dir="$1" tables listing rules line owned=0
-    _PF_HAS_NFT=0; _PF_HAS_CHAIN=0
+    local dir="$1" tables listing line rules af family tool owned=0 has jump chain
+    _PF_NFT4=""; _PF_NFT6=""; _PF_XT4=""; _PF_XT6=""
     if [ -e "$dir" ] || [ -L "$dir" ]; then
-        [ -d "$dir" ] && [ ! -L "$dir" ] && [ ! -L "$dir/.pd-proxy-owned" ] \
-        && [ -f "$dir/.pd-proxy-owned" ] \
-        && grep -Fxq 'PD-proxy owned resource' "$dir/.pd-proxy-owned" || return 1
+        [ -d "$dir" ] && [ ! -L "$dir" ] && [ ! -L "$dir/.pd-proxy-owned" ] &&
+            [ -f "$dir/.pd-proxy-owned" ] && grep -Fxq 'PD-proxy owned resource' "$dir/.pd-proxy-owned" || return 1
         owned=1
     fi
-    if ! command -v nft >/dev/null 2>&1; then
-        [ "$owned" = 0 ] || return 1
-        tables=""
-    else
+    tables=""
+    if command -v nft >/dev/null 2>&1; then
         tables=$(nft list tables 2>/dev/null) || return 1
-    fi
-    if printf '%s\n' "$tables" | grep -Fxq 'table ip pd_port_forward'; then
-        [ "$owned" = 1 ] || return 1
-        _PF_HAS_NFT=1
-        listing=$(nft list table ip pd_port_forward 2>/dev/null) || return 1
-        printf '%s\n' "$listing" | awk '
-            { sub(/^[ \t]+/, ""); sub(/[ \t]+$/, "") }
-            /^table ip pd_port_forward \{$/ { table++; next }
-            /^chain (prerouting|forward|postrouting) \{$/ { chains++; next }
-            /^type nat hook prerouting priority (dstnat|-100); policy accept;$/ { next }
-            /^type filter hook forward priority (-10|filter - 10); policy accept;$/ { next }
-            /^type nat hook postrouting priority (srcnat|100); policy accept;$/ { next }
-            /^}$/ || /^$/ { next }
-            / comment "PD-proxy:(pf[0-9][0-9][0-9][0-9]|forward-established)"$/ { owned++; next }
-            { bad=1 }
-            END { exit (bad || table != 1 || chains != 3 || owned < 1) ? 1 : 0 }
-        ' || return 1
-    fi
-    if command -v iptables >/dev/null 2>&1; then
-        rules=$(iptables -S 2>/dev/null) || return 1
+    elif [ "$owned" = 1 ]; then return 1; fi
+    for af in 4 6; do
+        family=ip; tool=iptables
+        if [ "$af" = 6 ]; then family=ip6; tool=ip6tables; fi
+        if grep -Fxq "table $family pd_port_forward" <<< "$tables"; then
+            [ "$owned" = 1 ] || return 1
+            listing=$(nft -a list table "$family" pd_port_forward 2>/dev/null) || return 1
+            awk -v family="$family" '
+                { sub(/[ \t]+# handle [0-9]+$/, ""); sub(/^[ \t]+/, ""); sub(/[ \t]+$/, "") }
+                $0=="table " family " pd_port_forward {" { table++; next }
+                /^chain (prerouting|forward|postrouting) \{$/ { if (++chains[$2]>1) bad=1; next }
+                /^type nat hook prerouting priority (dstnat|-100); policy accept;$/ { next }
+                /^type filter hook forward priority (-10|filter - 10); policy accept;$/ { next }
+                /^type nat hook postrouting priority (srcnat|100); policy accept;$/ { next }
+                /^}$/ || /^$/ { next }
+                / comment "PD-proxy:(pf[0-9][0-9][0-9][0-9]|forward-established)"$/ { owned++; next }
+                { bad=1 }
+                END { exit (bad || table!=1 || !chains["prerouting"] || !chains["forward"] || !chains["postrouting"] || !owned) }
+            ' <<< "$listing" || return 1
+            printf -v "_PF_NFT$af" '%s' "$listing"
+        fi
+        if ! command -v "$tool" >/dev/null 2>&1; then continue; fi
+        rules=$("$tool" -S 2>/dev/null) || return 1
+        has=0; jump=0; chain=""
         while IFS= read -r line; do
             case "$line" in
-                '-N PD_PORT_FORWARD') [ "$owned" = 1 ] || return 1; _PF_HAS_CHAIN=1 ;;
+                '-N PD_PORT_FORWARD') has=1 ;;
                 '-A PD_PORT_FORWARD '*)
-                    [ "$owned" = 1 ] || return 1
-                    printf '%s\n' "$line" | grep -Eq -- '--comment "?PD-proxy:forward-(established)"?( |$)|--comment "?PD-proxy:forward:pf[0-9]{4}"?( |$)' || return 1 ;;
-                *)
-                    if printf '%s\n' "$line" | grep -Eq -- '(-j|-g) PD_PORT_FORWARD( |$)'; then
-                        printf '%s\n' "$line" | grep -Eq -- '^-A FORWARD -m comment --comment "?PD-proxy:forward-jump"? -j PD_PORT_FORWARD$' || return 1
-                    fi ;;
+                    [[ "$line" =~ --comment[[:space:]]\"?PD-proxy:forward(-established|:pf[0-9]{4})\"?([[:space:]]|$) ]] || return 1
+                    chain+="$line"$'\n' ;;
+                *' -j PD_PORT_FORWARD'|*' -g PD_PORT_FORWARD'|*' -j PD_PORT_FORWARD '*|*' -g PD_PORT_FORWARD '*)
+                    [ "${line//\"/}" = '-A FORWARD -m comment --comment PD-proxy:forward-jump -j PD_PORT_FORWARD' ] || return 1
+                    jump=$((jump+1)) ;;
             esac
         done <<< "$rules"
-    fi
+        if [ "$has" = 1 ] || [ "$jump" != 0 ] || [ -n "$chain" ]; then
+            [ "$owned" = 1 ] && [ "$has" = 1 ] && [ -n "$chain" ] && [ "$jump" -le 1 ] || return 1
+            printf -v "_PF_XT$af" '%s' "$jump$chain"
+        fi
+    done
 }
 
 forward_assert_owned() {
-    local dir unit
+    local dir unit file vendor
     dir=$(forward_dir); unit=$(forward_unit_file)
-    if [ -e "$dir" ] || [ -L "$dir" ]; then
-        [ -d "$dir" ] && [ ! -L "$dir" ] && [ -f "$dir/.pd-proxy-owned" ] \
-            || { err "端口转发目录所有权无法确认"; return 1; }
+    forward_runtime_guard "$dir" || { err "转发资源所有权或查询结果无法确认，已停止"; return 1; }
+    for file in "$unit" "$SYSTEMD_DIR/pd-forward-dns.service" "$SYSTEMD_DIR/pd-forward-dns.timer"; do
+        [ ! -L "$file" ] && { [ ! -e "$file" ] || unit_is_pd_owned "$file"; } ||
+            { err "转发 unit 所有权无法确认"; return 1; }
+        for vendor in /lib/systemd/system /usr/lib/systemd/system; do
+            [ ! -e "$vendor/${file##*/}" ] && [ ! -L "$vendor/${file##*/}" ] ||
+                { err "发现同名系统 unit，请先处理冲突"; return 1; }
+        done
+    done
+    file=$(forward_sysctl_file)
+    [ ! -L "$file" ] && { [ ! -e "$file" ] || { [ -f "$file" ] && grep -Fxq '# PD-proxy owned resource' "$file"; }; } || return 1
+    for file in "$dir"/rules "$dir"/active "$dir"/rules.nft "$dir"/apply.sh; do
+        [ ! -L "$file" ] && { [ ! -e "$file" ] || [ -f "$file" ]; } || return 1
+    done
+    if [ -d "$dir" ]; then
+        for file in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+            [ -e "$file" ] || [ -L "$file" ] || continue
+            case "${file##*/}" in rules|active|rules.nft|apply.sh|.pd-proxy-owned) ;;
+                *) err "转发目录含未知文件，已停止"; return 1 ;;
+            esac
+        done
     fi
-    [ ! -L "$unit" ] || { err "端口转发 unit 是符号链接，拒绝操作"; return 1; }
-    [ ! -e "$unit" ] || unit_is_pd_owned "$unit" \
-        || { err "端口转发 unit 所有权无法确认"; return 1; }
-    forward_runtime_guard "$dir" || { err "端口转发规则所有权或查询结果无法确认"; return 1; }
+    [ ! -e "$dir/apply.sh" ] || grep -Fxq '# PD-proxy owned resource' "$dir/apply.sh" || return 1
+    [ ! -e "$dir/rules.nft" ] || grep -Eq '^(# PD-proxy owned resource|table ip pd_port_forward \{)$' "$dir/rules.nft" || return 1
 }
 
 forward_rule_line() {
@@ -5786,27 +5919,6 @@ forward_enabled_count() {
     awk -F'|' '$2 == "1" { n++ } END { print n+0 }' "$rules"
 }
 
-forward_runtime_status() {
-    local enabled
-    enabled=$(forward_enabled_count)
-    if [ "$(forward_rule_count)" -eq 0 ]; then
-        echo "未配置"
-        return 0
-    fi
-    systemctl is-active --quiet pd-port-forward.service 2>/dev/null \
-        || { echo "需修复（服务未运行）"; return 1; }
-    nft list table ip pd_port_forward >/dev/null 2>&1 \
-        || { echo "需修复（nft规则缺失）"; return 1; }
-    [ "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo 0)" = 1 ] \
-        || { echo "需修复（内核转发关闭）"; return 1; }
-    if command -v iptables >/dev/null 2>&1 \
-        && ! iptables -C FORWARD -m comment --comment PD-proxy:forward-jump -j PD_PORT_FORWARD >/dev/null 2>&1; then
-        echo "需修复（FORWARD入口缺失）"
-        return 1
-    fi
-    echo "正常（启用 $enabled 条）"
-}
-
 forward_next_id() {
     local n id rules
     rules=$(forward_rules_file)
@@ -5825,195 +5937,370 @@ forward_port_range_conflict() {
     local start="$1" end="$2" exclude="${3:-}" rules
     rules=$(forward_rules_file)
     [ -f "$rules" ] || return 1
-    awk -F'|' -v start="$start" -v end="$end" -v exclude="$exclude" \
-        '$1 != exclude && $4 >= start && $4 <= end { found=1 } END { exit found ? 0 : 1 }' "$rules"
-}
-
-forward_listen_port_conflict() {
-    local port="$1" exclude="${2:-}"
-    forward_port_range_conflict "$port" "$port" "$exclude"
-}
-
-forward_validate_candidate() {
-    local id="$1" name="$2" proto="$3" listen_port="$4" target_ip="$5" target_port="$6"
-    forward_validate_name "$name" || return 1
-    forward_validate_proto "$proto" || return 1
-    validate_port "$listen_port" "入口"
-    forward_validate_ipv4 "$target_ip" || return 1
-    validate_port "$target_port" "目标"
-    if state_port_range_conflict "$listen_port" "$listen_port" "$id"; then
-        err "入口端口 $listen_port 与已安装的 PD 协议冲突"
-        return 1
-    fi
-    if forward_listen_port_conflict "$listen_port" "$id"; then
-        err "入口端口 $listen_port 已被另一条端口转发保留"
-        return 1
-    fi
-    if port_in_use "$listen_port"; then
-        err "入口端口 $listen_port 已被本机程序监听"
-        return 1
-    fi
-    if command -v ip >/dev/null 2>&1 && ip -4 -o addr show 2>/dev/null \
-        | awk '{split($4,a,"/"); print a[1]}' | grep -Fqx "$target_ip" \
-        && [ "$listen_port" = "$target_port" ]; then
-        err "目标指向本机同一端口，会形成转发回路"
-        return 1
-    fi
-}
-
-forward_rule_upsert() {
-    local id="$1" line="$2" rules dir tmp
-    rules=$(forward_rules_file); dir=$(forward_dir)
-    forward_prepare_dir || return 1
-    tmp=$(mktemp "$dir/.rules.XXXXXX") || return 1
-    chmod 600 "$tmp" || { rm -f "$tmp"; return 1; }
-    awk -F'|' -v id="$id" '$1 != id { print }' "$rules" > "$tmp" || { rm -f "$tmp"; return 1; }
-    printf '%s\n' "$line" >> "$tmp" || { rm -f "$tmp"; return 1; }
-    mv -f "$tmp" "$rules" || { rm -f "$tmp"; return 1; }
-}
-
-forward_rule_remove_record() {
-    local id="$1" rules dir tmp
-    rules=$(forward_rules_file); dir=$(forward_dir)
-    [ -f "$rules" ] || return 0
-    tmp=$(mktemp "$dir/.rules.XXXXXX") || return 1
-    chmod 600 "$tmp" || { rm -f "$tmp"; return 1; }
-    awk -F'|' -v id="$id" '$1 != id { print }' "$rules" > "$tmp" || { rm -f "$tmp"; return 1; }
-    mv -f "$tmp" "$rules" || { rm -f "$tmp"; return 1; }
+    awk -F'|' -v start="$start" -v end="$end" -v exclude="$exclude" '
+        $1!=exclude {n=split($4,p,"-"); if (p[1]+0<=end && p[n]+0>=start) found=1}
+        END {exit !found}' "$rules"
 }
 
 forward_validate_rules_file() {
-    local rules line id enabled proto listen target target_port name extra seen=" " count=0
-    rules=$(forward_rules_file)
-    [ -f "$rules" ] || return 0
-    while IFS='|' read -r id enabled proto listen target target_port name extra; do
-        [ -n "$id$enabled$proto$listen$target$target_port$name$extra" ] || continue
-        [ -z "$extra" ] || { err "端口转发状态字段数量无效"; return 1; }
-        forward_validate_id "$id" || return 1
-        case " $seen " in *" $id "*) err "端口转发编号重复: $id"; return 1 ;; esac
-        seen="$seen$id "
-        case "$enabled" in 0|1) ;; *) err "端口转发启用状态无效: $id"; return 1 ;; esac
-        forward_validate_name "$name" || return 1
-        forward_validate_proto "$proto" || return 1
-        validate_port "$listen" "入口"
-        forward_validate_ipv4 "$target" || return 1
-        validate_port "$target_port" "目标"
-        count=$((count + 1))
-        [ "$count" -le 100 ] || { err "端口转发规则最多 100 条"; return 1; }
+    local rules="${1:-$(forward_rules_file)}" id enabled proto listen target dest name family
+    [ -f "$rules" ] && [ ! -L "$rules" ] || return 1
+    awk -F'|' '
+        NF!=7 && NF!=8 || (NF==8 && !$8) || ids[$1]++ || NR>100 {exit 1}
+        {n=split($4,p,"-"); for(i=1;i<NR;i++) if (p[1]+0<=hi[i] && p[n]+0>=lo[i]) exit 2
+         lo[NR]=p[1]+0; hi[NR]=p[n]+0}
+    ' "$rules" || { err "转发记录格式、编号或入口端口段冲突（停用规则也保留端口，最多 100 条）"; return 1; }
+    if [ -s "$rules" ] && [ -n "$(tail -c 1 "$rules")" ]; then err "转发文件末行不完整"; return 1; fi
+    while IFS='|' read -r id enabled proto listen target dest name family; do
+        forward_validate_id "$id" && [[ "$enabled" = [01] ]] && forward_validate_name "$name" &&
+            forward_validate_proto "$proto" && forward_port_pair "$listen" "$dest" &&
+            forward_validate_family "$target" "${family:-4}" || { err "转发记录无效，请核对字段和地址族"; return 1; }
     done < "$rules"
 }
 
-forward_generate_nft() {
-    local rules nft id enabled proto listen target target_port name extra transport check
-    rules=$(forward_rules_file); nft=$(forward_nft_file)
+# 一次读取本机监听，避免为端口段逐端口调用 ss。转发间冲突由候选文件整体检查。
+forward_check_ports() {
+    local sockets id enabled proto listen rest start end busy
+    sockets=$(ss -H -lntu 2>/dev/null) || { err "无法读取本机监听端口"; return 1; }
+    while IFS='|' read -r id enabled proto listen rest; do
+        [ "$enabled" = 1 ] || continue
+        start="${listen%-*}"; end="${listen##*-}"
+        if state_port_range_conflict "$start" "$end" "" protocols; then
+            err "$id 入口 $listen 与本机代理协议冲突"; return 1
+        fi
+        busy=$(awk -v lo="$start" -v hi="$end" '{p=$5; sub(/^.*:/,"",p); if(p~/^[0-9]+$/ && p+0>=lo && p+0<=hi) {print p; exit}}' <<< "$sockets") || return 1
+        [ -z "$busy" ] || { err "$id 入口端口 $busy 已有本机程序监听"; return 1; }
+    done < "$1"
+}
+
+# 两个地址族各自生成 NAT 和过滤规则；端口偏移逐个展开，避免 NAT 随机选端口。
+forward_render_nft() {
+    local af family
+    echo '# PD-proxy owned resource'
+    for af in 4 6; do
+        family=ip; [ "$af" != 6 ] || family=ip6
+        awk -F'|' -v af="$af" -v f="$family" '
+        $2==af {
+            if (!n++) {
+                print "table " f " pd_port_forward {"
+                print "  chain prerouting {"
+                print "    type nat hook prerouting priority dstnat; policy accept;"
+            }
+            key[n]=$1; proto[n]=$3; listen[n]=$4; addr[n]=$5; dest[n]=$6
+            host=(af==6?"[" $5 "]":$5)
+            m=split($4,a,"-"); k=split($6,b,"-")
+            last=(k==1?a[1]:a[m])+0
+            for (p=a[1]+0;p<=last;p++) {
+                src=(k==1?$4:p)
+                printf "    fib daddr type local %s dport %s dnat to %s:%d comment \"PD-proxy:%s\"\n",$3,src,host,b[1]+p-a[1],$1
+            }
+        }
+        END {
+            if (!n) exit
+            print "  }"
+            print "  chain forward {"
+            print "    type filter hook forward priority -10; policy accept;"
+            for(i=1;i<=n;i++) {
+                matchport=" ct original proto-dst " listen[i]
+                mark=" comment \"PD-proxy:" key[i] "\""
+                print "    ct status dnat ct direction original " f " daddr " addr[i] " " proto[i] " dport " dest[i] matchport " counter accept" mark
+                print "    ct status dnat ct direction reply " f " saddr " addr[i] " " proto[i] " sport " dest[i] matchport " counter accept" mark
+            }
+            print "  }"
+            print "  chain postrouting {"
+            print "    type nat hook postrouting priority srcnat; policy accept;"
+            for(i=1;i<=n;i++)
+                print "    ct status dnat " f " daddr " addr[i] " " proto[i] " dport " dest[i] " ct original proto-dst " listen[i] " masquerade comment \"PD-proxy:" key[i] "\""
+            print "  }"
+            print "}"
+        }' "$1" || return 1
+    done
+}
+
+# 只更新自有链。--noflush 保留其他链，已存在的入口跳转不重复插入。
+forward_xt_rules() {
+    local af="$1" active="$2" jump="$3" id fam proto listen addr dest rest dir fields
+    echo '*filter'
+    echo ':PD_PORT_FORWARD - [0:0]'
+    [ "$jump" = 1 ] || echo '-I FORWARD 1 -m comment --comment PD-proxy:forward-jump -j PD_PORT_FORWARD'
+    while IFS='|' read -r id fam proto listen addr dest rest; do
+        [ "$fam" = "$af" ] || continue
+        for dir in ORIGINAL REPLY; do
+            if [ "$dir" = ORIGINAL ]; then fields="-d $addr --dport ${dest/-/:}"
+            else fields="-s $addr --sport ${dest/-/:}"; fi
+            printf '%s\n' "-A PD_PORT_FORWARD -p $proto $fields -m conntrack --ctstate DNAT --ctdir $dir --ctorigdstport ${listen/-/:} -m comment --comment PD-proxy:forward:$id -j ACCEPT"
+        done
+    done < "$active"
+    echo COMMIT
+}
+
+forward_xt_sync() {
+    local phase="$1" af="$2" active="$3" tool=iptables old="$_PF_XT4" restore
+    if [ "$af" = 6 ]; then tool=ip6tables; old="$_PF_XT6"; fi
+    if [ -n "$active" ] && grep -q "^[^|]*|$af|" "$active"; then
+        restore="$tool-restore"
+        command -v "$restore" >/dev/null || { echo "缺少 $restore" >&2; return 1; }
+        if [ "$phase" = check ]; then
+            forward_xt_rules "$af" "$active" "${old:0:1}" | "$restore" --noflush --test || return 1
+        else
+            forward_xt_rules "$af" "$active" "${old:0:1}" | "$restore" --noflush || return 1
+        fi
+    elif [ "$phase" = apply ] && [ -n "$old" ]; then
+        if [ "${old:0:1}" = 1 ]; then
+            "$tool" -D FORWARD -m comment --comment PD-proxy:forward-jump -j PD_PORT_FORWARD || return 1
+        fi
+        "$tool" -F PD_PORT_FORWARD && "$tool" -X PD_PORT_FORWARD || return 1
+    fi
+}
+
+forward_kernel() {
+    local af="$1" phase="$2" key=net.ipv4.ip_forward routes value
+    if [ "$af" = 6 ]; then
+        key=net.ipv6.conf.all.forwarding
+        ip -6 -o addr show scope global | grep 'inet6 ' >/dev/null || { echo "缺少全局 IPv6 地址" >&2; return 1; }
+    fi
+    value=$(sysctl -n "$key") || return 1
+    [ "$value" != 1 ] || return 0
+    [ "$phase" != status ] || return 1
+    if [ "$af" = 6 ]; then
+        routes=$(ip -6 route show default) || return 1
+        if [[ "$routes" = *"proto ra"* ]]; then
+            echo "默认 IPv6 路由依赖 RA，请先确认路由器通告配置并安全开启 IPv6 转发" >&2
+            return 1
+        fi
+    fi
+    [ "$phase" != apply ] || sysctl -q -w "$key=1" || return 1
+}
+
+# 只改发生变化的 nft 规则。旧版本没有句柄、链布局不完整或全量清理时，
+# 仅对已通过所有权检查的对应地址族在同一事务中换表。
+forward_nft_batch() {
+    local file="$1"
     {
-        echo 'table ip pd_port_forward {'
-        echo '  chain prerouting {'
-        echo '    type nat hook prerouting priority dstnat; policy accept;'
-        while IFS='|' read -r id enabled proto listen target target_port name extra; do
-            [ "$enabled" = 1 ] || continue
-            for transport in $([ "$proto" = both ] && echo 'tcp udp' || echo "$proto"); do
-                printf '    fib daddr type local %s dport %s dnat to %s:%s comment "PD-proxy:%s"\n' \
-                    "$transport" "$listen" "$target" "$target_port" "$id"
-            done
-        done < "$rules"
-        echo '  }'
-        echo '  chain forward {'
-        echo '    type filter hook forward priority -10; policy accept;'
-        echo '    ct state established,related accept comment "PD-proxy:forward-established"'
-        while IFS='|' read -r id enabled proto listen target target_port name extra; do
-            [ "$enabled" = 1 ] || continue
-            for transport in $([ "$proto" = both ] && echo 'tcp udp' || echo "$proto"); do
-                printf '    ct status dnat ip daddr %s %s dport %s accept comment "PD-proxy:%s"\n' \
-                    "$target" "$transport" "$target_port" "$id"
-            done
-        done < "$rules"
-        echo '  }'
-        echo '  chain postrouting {'
-        echo '    type nat hook postrouting priority srcnat; policy accept;'
-        while IFS='|' read -r id enabled proto listen target target_port name extra; do
-            [ "$enabled" = 1 ] || continue
-            for transport in $([ "$proto" = both ] && echo 'tcp udp' || echo "$proto"); do
-                printf '    ct status dnat ip daddr %s %s dport %s masquerade comment "PD-proxy:%s"\n' \
-                    "$target" "$transport" "$target_port" "$id"
-            done
-        done < "$rules"
-        echo '  }'
-        echo '}'
-    } | atomic_write_file "$nft" 600 || return 1
-    mktemp_pd check
-    sed "s/pd_port_forward/pd_port_forward_check_$$/g" "$nft" > "$check" || return 1
-    nft -c -f "$check" || { err "生成的 nftables 规则未通过语法检查"; return 1; }
+        printf '%s\n%s\n%s\n' "$_PF_NFT4" "$_PF_NFT6" '---candidate---'
+        if [ -n "$file" ]; then cat "$file" || return 1; fi
+    } | awk '
+        /^---candidate---$/ {new=1; next}
+        /^table / {f=$2; if(!new) existing[f]=1; chain=""}
+        !f || /^#/ || !NF {next}
+        {
+            if (new) {count[f]++; full[f,count[f]]=$0}
+            handle=$NF
+            if ($0 !~ /# handle [0-9]+$/) handle=""
+            sub(/[ \t]+# handle [0-9]+$/,"")
+            sub(/^[ \t]+/,"")
+            if ($1=="chain") chain=$2
+            if (!new && $1=="type") hooks[f]++
+            if ($0 !~ / comment "PD-proxy:/) next
+            sig=$0
+            gsub(/counter packets [0-9]+ bytes [0-9]+/,"counter",sig)
+            k=f SUBSEP chain SUBSEP sig
+            if (!new) {
+                if (!handle || old[k] || /forward-established/) rebuild[f]=1
+                old[k]=handle; fam[k]=f; chains[k]=chain
+            } else {
+                want[k]=1; add[++n]=k
+                command[k]="add rule " f " pd_port_forward " chain " " $0
+            }
+        }
+        END {
+            for (i=4; i<=6; i+=2) {
+                f=(i==4?"ip":"ip6")
+                if (!existing[f] || !count[f] || rebuild[f] || hooks[f]!=3) {
+                    if (existing[f]) print "delete table " f " pd_port_forward"
+                    for(j=1;j<=count[f];j++) print full[f,j]
+                    continue
+                }
+                for (k in old) if (fam[k]==f && !want[k])
+                    print "delete rule " f " pd_port_forward " chains[k] " handle " old[k]
+                for (j=1;j<=n;j++) {
+                    k=add[j]
+                    if (index(k,f SUBSEP)==1 && !old[k]) print command[k]
+                }
+            }
+        }'
+}
+
+forward_runtime_load() {
+    local dir="$1" mode="$2" af active="" batch="" nft_file="$1/rules.nft"
+    forward_runtime_guard "$dir" || { echo "端口转发所有权无法确认，拒绝修改" >&2; return 1; }
+    if [ "$mode" = apply ]; then
+        active="$dir/active"
+        [ -f "$active" ] && [ ! -L "$active" ] && [ -f "$nft_file" ] && [ ! -L "$nft_file" ] || return 1
+        grep -Fxq '# PD-proxy owned resource' "$nft_file" || return 1
+    elif [ "$mode" != remove ]; then return 2; fi
+    [ "$mode" = apply ] || nft_file=""
+    batch=$(forward_nft_batch "$nft_file") || return 1
+    if [ -n "$batch" ]; then nft -c -f - <<< "$batch" || return 1; fi
+    for af in 4 6; do
+        forward_xt_sync check "$af" "$active" || return 1
+        if [ -n "$active" ] && grep -q "^[^|]*|$af|" "$active"; then
+            forward_kernel "$af" check || return 1
+        fi
+    done
+    for af in 4 6; do
+        if [ -n "$active" ] && grep -q "^[^|]*|$af|" "$active"; then
+            forward_kernel "$af" apply || return 1
+        fi
+    done
+    # 同一 nft 事务提交两个地址族的变化。
+    if [ -n "$batch" ]; then nft -f - <<< "$batch" || return 1; fi
+    for af in 4 6; do forward_xt_sync apply "$af" "$active" || return 1; done
 }
 
 forward_generate_apply_script() {
-    local rules apply nft id enabled proto listen target target_port name extra transport
-    rules=$(forward_rules_file); apply=$(forward_apply_file); nft=$(forward_nft_file)
+    local dir nft_hash active_hash
+    dir=$(forward_dir)
+    nft_hash=$(sha256_file "$dir/rules.nft") && active_hash=$(sha256_file "$dir/active") || return 1
+    [[ "$nft_hash" =~ ^[0-9a-f]{64}$ && "$active_hash" =~ ^[0-9a-f]{64}$ ]] || return 1
     {
-        cat <<EOF
-#!/usr/bin/env bash
-# PD-proxy owned resource
-set -euo pipefail
-EOF
-        declare -f forward_runtime_guard
-        printf 'forward_dir=%q\n' "$(forward_dir)"
-        cat <<'EOF'
-mode="${1:-apply}"
-case "$mode" in apply|remove) ;; *) exit 2 ;; esac
-forward_runtime_guard "$forward_dir" || { echo '端口转发所有权无法确认，拒绝修改' >&2; exit 1; }
-nft_bin="$(command -v nft)"
-remove_runtime() {
-    if [ "$_PF_HAS_NFT" = 1 ]; then
-        "$nft_bin" delete table ip pd_port_forward
-    fi
-    if command -v iptables >/dev/null 2>&1; then
-        while iptables -C FORWARD -m comment --comment PD-proxy:forward-jump -j PD_PORT_FORWARD >/dev/null 2>&1; do
-            iptables -D FORWARD -m comment --comment PD-proxy:forward-jump -j PD_PORT_FORWARD
-        done
-        if [ "$_PF_HAS_CHAIN" = 1 ]; then
-            iptables -F PD_PORT_FORWARD
-            iptables -X PD_PORT_FORWARD
+        printf '%s\n' '#!/usr/bin/env bash' '# PD-proxy owned resource' 'set -euo pipefail'
+        declare -f sha256_file forward_runtime_guard forward_xt_rules forward_xt_sync forward_kernel forward_nft_batch forward_runtime_load
+        printf 'if [ "${1:-apply}" = apply ]; then\n'
+        printf '    [ "$(sha256_file %q)" = %q ] || exit 1\n' "$dir/rules.nft" "$nft_hash"
+        printf '    [ "$(sha256_file %q)" = %q ] || exit 1\n' "$dir/active" "$active_hash"
+        echo fi
+        printf 'forward_runtime_load %q "${1:-apply}"\n' "$(forward_dir)"
+    } | atomic_write_file "$(forward_apply_file)" 700
+}
+
+# 按协议、方向、入口与目标核对转发项，不把计数值或 nft 输出缩进纳入比较。
+forward_inventory() {
+    awk '
+    {sub(/[ \t]+# handle [0-9]+$/,"")}
+    $1=="table" {family=$2}
+    $1=="chain" {chain=$2}
+    / comment "PD-proxy:pf/ {
+        proto=port=addr=orig=direction=action=""
+        for(i=1;i<=NF;i++) {
+            if($i=="tcp" || $i=="udp") {proto=$i;port=$(i+2)}
+            if($i=="dnat" && $(i+1)=="to") {addr=$(i+2);action="dnat"}
+            if($i=="saddr" || $i=="daddr") addr=$(i+1)
+            if($i=="proto-dst") orig=$(i+1)
+            if($i=="direction") direction=$(i+1)
+            if($i=="counter") action=($NF!="" && $(NF-2)=="accept"?"counter":"invalid")
+            if($i=="masquerade") action=$i
+        }
+        print family,chain,$NF,proto,port,tolower(addr),orig,direction,action
+    }' | LC_ALL=C sort
+}
+
+forward_xt_inventory() {
+    awk '
+        $1=="-A" && $2=="PD_PORT_FORWARD" {
+            proto=addr=port=entry=dir=mark=verdict=state=""
+            for(i=3;i<=NF;i++) {
+                if($i=="-p") proto=$(i+1)
+                if($i=="-s" || $i=="-d") {addr=$(i+1);sub(/\/(32|128)$/,"",addr); addr=$i tolower(addr)}
+                if($i=="--dport" || $i=="--sport") port=$i $(i+1)
+                if($i=="--ctdir") dir=$(i+1)
+                if($i=="--ctstate") state=$(i+1)
+                if($i=="--ctorigdstport") entry=$(i+1)
+                if($i=="--comment") {mark=$(i+1);gsub(/"/,"",mark)}
+                if($i=="-j") verdict=$(i+1)
+            }
+            print mark,proto,addr,port,entry,dir,state,verdict
+        }' | LC_ALL=C sort
+}
+
+forward_check_live() {
+    local dir="$1" af listing xt expected live
+    forward_runtime_guard "$dir" || return 1
+    [ -f "$dir/active" ] && [ ! -L "$dir/active" ] && [ -f "$dir/rules.nft" ] && [ ! -L "$dir/rules.nft" ] || return 1
+    forward_validate_rules_file "$dir/rules" || return 1
+    expected=$(forward_compile "$dir/rules" "$dir/active" restore) || return 1
+    [ "$expected" = "$(cat "$dir/active")" ] || return 1
+    forward_render_nft "$dir/active" | cmp -s - "$dir/rules.nft" || return 1
+    expected=$(forward_inventory < "$dir/rules.nft") || return 1
+    live=$(printf '%s\n%s\n' "$_PF_NFT4" "$_PF_NFT6" | forward_inventory) || return 1
+    [ "$expected" = "$live" ] || return 1
+    for af in 4 6; do
+        listing="$_PF_NFT4"; xt="$_PF_XT4"
+        if [ "$af" = 6 ]; then listing="$_PF_NFT6"; xt="$_PF_XT6"; fi
+        if ! grep -q "^[^|]*|$af|" "$dir/active"; then
+            [ -z "$listing$xt" ] || return 1
+            continue
+        fi
+        [ -n "$listing" ] && [ "${xt:0:1}" = 1 ] && forward_kernel "$af" status || return 1
+        expected=$(forward_xt_rules "$af" "$dir/active" 1 | forward_xt_inventory) || return 1
+        live=$(forward_xt_inventory <<< "${xt:1}") || return 1
+        [ "$expected" = "$live" ] || return 1
+    done
+}
+
+forward_runtime_status() {
+    local dir
+    dir=$(forward_dir)
+    if [ "$(forward_rule_count)" -eq 0 ]; then echo "未配置"; return 0; fi
+    systemctl is-active --quiet pd-port-forward.service 2>/dev/null || { echo "需修复（服务未运行）"; return 1; }
+    [ -f "$dir/active" ] || { echo "旧规则，请检查并修复"; return 1; }
+    forward_check_live "$dir" 2>/dev/null || { echo "需修复（规则、入口或内核转发异常）"; return 1; }
+    if forward_has_dns "$dir/active"; then
+        systemctl is-active --quiet pd-forward-dns.timer 2>/dev/null || { echo "需修复（域名刷新未运行）"; return 1; }
+        if systemctl is-failed --quiet pd-forward-dns.service 2>/dev/null; then
+            echo "规则已加载，上次域名刷新失败，请查看服务日志"; return 1
         fi
     fi
+    echo "规则已核对（启用 $(forward_enabled_count) 条）"
 }
-remove_runtime
-[ "$mode" = remove ] && exit 0
-sysctl -q -w net.ipv4.ip_forward=1
+
+forward_traffic() {
+    local af
+    for af in ip ip6; do
+        nft list table "$af" pd_port_forward 2>/dev/null || true
+    done | awk '
+        /counter packets .* bytes .* comment "PD-proxy:pf/ {
+            id=$NF; gsub(/"|PD-proxy:/,"",id)
+            for(i=1;i<NF;i++) if($i=="bytes") bytes[id]+=$(i+1)
+        }
+        END {for(id in bytes) printf "%s %.0f\n",id,bytes[id]}'
+}
+
+forward_has_dns() {
+    awk -F'|' '$7 ~ /[A-Za-z]/ && $7 !~ /:/ {found=1} END{exit !found}' "$1"
+}
+
+forward_dns_timer() {
+    local active="$1" timer="$SYSTEMD_DIR/pd-forward-dns.timer" service="$SYSTEMD_DIR/pd-forward-dns.service"
+    if [ -n "$active" ] && forward_has_dns "$active"; then
+        atomic_write_file "$service" 644 <<EOF || return 1
+[Unit]
+Description=PD-proxy: refresh forwarding addresses
+After=network-online.target pd-port-forward.service
+
+[Service]
+Type=oneshot
+ExecStart=$BASE_DIR/install.sh --forward-refresh
 EOF
-        printf '"$nft_bin" -f %q\n' "$nft"
-        cat <<'EOF'
-if command -v iptables >/dev/null 2>&1; then
-    iptables -N PD_PORT_FORWARD
-    iptables -I FORWARD 1 -m comment --comment PD-proxy:forward-jump -j PD_PORT_FORWARD
-    iptables -A PD_PORT_FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment PD-proxy:forward-established -j ACCEPT
+        atomic_write_file "$timer" 644 <<'EOF' || return 1
+[Unit]
+Description=PD-proxy: forwarding DNS timer
+
+[Timer]
+OnActiveSec=1min
+OnUnitActiveSec=5min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target
 EOF
-        while IFS='|' read -r id enabled proto listen target target_port name extra; do
-            [ "$enabled" = 1 ] || continue
-            for transport in $([ "$proto" = both ] && echo 'tcp udp' || echo "$proto"); do
-                printf '    iptables -A PD_PORT_FORWARD -p %q -d %q --dport %q -m conntrack --ctstate NEW,ESTABLISHED,RELATED -m comment --comment %q -j ACCEPT\n' \
-                    "$transport" "$target" "$target_port" "PD-proxy:forward:$id"
-            done
-        done < "$rules"
-        echo 'fi'
-    } | atomic_write_file "$apply" 700
+        systemctl daemon-reload && systemctl enable --now pd-forward-dns.timer >/dev/null || return 1
+    elif [ -e "$timer" ] || [ -e "$service" ]; then
+        if [ -e "$timer" ]; then systemctl disable --now pd-forward-dns.timer >/dev/null || return 1; fi
+        rm -f "$timer" "$service" && systemctl daemon-reload || return 1
+    fi
 }
 
 forward_install_persistence() {
     local unit sysctl apply
     unit=$(forward_unit_file); sysctl=$(forward_sysctl_file); apply=$(forward_apply_file)
-    if [ -e "$sysctl" ]; then
-        [ -f "$sysctl" ] && [ ! -L "$sysctl" ] && grep -q '^# PD-proxy owned resource$' "$sysctl" \
-            || { err "IPv4 转发 sysctl 文件已存在且所有权未知: $sysctl"; return 1; }
-    else
-        {
-            echo '# PD-proxy owned resource'
-            echo 'net.ipv4.ip_forward=1'
-        } | atomic_write_file "$sysctl" 644 || return 1
-    fi
-    [ ! -e "$unit" ] || unit_is_pd_owned "$unit" || { err "端口转发 unit 所有权未知"; return 1; }
+    # IPv6 在加载时核验 RA 路由后开启，避免开机时提前改变系统路由行为。
+    if grep -q '^[^|]*|4|' "$(forward_dir)/active"; then
+        printf '%s\n' '# PD-proxy owned resource' 'net.ipv4.ip_forward=1' | atomic_write_file "$sysctl" 644 || return 1
+    elif [ -e "$sysctl" ]; then rm -f "$sysctl" || return 1; fi
     atomic_write_file "$unit" 644 <<EOF || return 1
 [Unit]
-Description=PD-proxy: IPv4 port forwarding
+Description=PD-proxy: port forwarding
 Wants=network-online.target
 After=network-online.target ufw.service docker.service
 
@@ -6021,132 +6308,133 @@ After=network-online.target ufw.service docker.service
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=$apply apply
+ExecReload=$apply apply
 ExecStop=$apply remove
 
 [Install]
 WantedBy=multi-user.target
 EOF
-    systemctl daemon-reload || return 1
-    systemctl enable pd-port-forward.service >/dev/null || return 1
+    systemctl daemon-reload && systemctl enable pd-port-forward.service >/dev/null || return 1
 }
 
 forward_apply_current() {
-    local apply
-    apply=$(forward_apply_file)
-    forward_assert_owned || return 1
-    forward_validate_rules_file || return 1
-    check_nftables || { err "当前系统不支持可用的 nftables"; return 1; }
-    forward_generate_nft || return 1
-    forward_generate_apply_script || return 1
-    forward_install_persistence || return 1
-    "$apply" apply || return 1
-    if command -v iptables >/dev/null 2>&1; then save_iptables || return 1; fi
-    systemctl restart pd-port-forward.service || return 1
+    local rules="$1" active="$2" dir action=start
+    dir=$(forward_dir)
+    forward_assert_owned && forward_prepare_dir || return 1
+    atomic_write_file "$dir/rules" 600 < "$rules" || return 1
+    atomic_write_file "$dir/active" 600 < "$active" || return 1
+    forward_render_nft "$active" | atomic_write_file "$dir/rules.nft" 600 || return 1
+    forward_generate_apply_script && forward_install_persistence || return 1
+    if systemctl is-active --quiet pd-port-forward.service; then action=reload; fi
+    systemctl "$action" pd-port-forward.service || return 1
+    forward_check_live "$dir" || { err "实际转发表与预期不符"; return 1; }
+    forward_dns_timer "$active" || return 1
     state_set_fields forward "status=installed" "rules=$(forward_rule_count)" "enabled=$(forward_enabled_count)" || return 1
 }
 
 forward_teardown() {
-    local dir unit sysctl apply
-    dir=$(forward_dir); unit=$(forward_unit_file); sysctl=$(forward_sysctl_file); apply=$(forward_apply_file)
+    local dir unit sysctl
+    dir=$(forward_dir); unit=$(forward_unit_file); sysctl=$(forward_sysctl_file)
     forward_assert_owned || return 1
-    if [ -x "$apply" ]; then "$apply" remove || return 1; fi
-    if [ -e "$unit" ]; then
-        unit_is_pd_owned "$unit" || { err "端口转发 unit 所有权未知"; return 1; }
-        systemctl disable --now pd-port-forward.service >/dev/null 2>&1 || true
-        rm -f "$unit" || return 1
-        systemctl daemon-reload || return 1
+    if [ ! -d "$dir" ] && [ ! -f "$unit" ] && [ ! -f "$sysctl" ] &&
+        [ ! -f "$SYSTEMD_DIR/pd-forward-dns.timer" ] && [ ! -f "$SYSTEMD_DIR/pd-forward-dns.service" ]; then return 0; fi
+    forward_dns_timer "" || return 1
+    if [ -f "$unit" ]; then
+        systemctl disable --now pd-port-forward.service >/dev/null || return 1
     fi
-    if [ -e "$sysctl" ]; then
-        [ -f "$sysctl" ] && [ ! -L "$sysctl" ] && grep -q '^# PD-proxy owned resource$' "$sysctl" \
-            || { err "IPv4 转发 sysctl 文件所有权未知"; return 1; }
-        rm -f "$sysctl" || return 1
-        warn "已删除本脚本的 IPv4 转发持久化文件；运行时 ip_forward 保持不变以免影响其他服务"
-    fi
-    if command -v iptables >/dev/null 2>&1; then save_iptables || return 1; fi
-    if [ -e "$dir" ]; then
-        [ -f "$dir/.pd-proxy-owned" ] || { err "端口转发目录所有权未知"; return 1; }
-        rm -rf -- "$dir" || return 1
+    # 服务原本未运行时仍可能有残留。只删除通过所有权检查的资源。
+    forward_runtime_load "$dir" remove || return 1
+    rm -f "$unit" "$sysctl" && systemctl daemon-reload || return 1
+    if [ -d "$dir" ]; then
+        rm -f "$dir/rules" "$dir/active" "$dir/apply.sh" "$dir/rules.nft" || return 1
+        rm -f "$dir/.pd-proxy-owned" && rmdir "$dir" || return 1
     fi
     state_del forward || return 1
 }
 
-forward_restore_snapshot() {
-    local snapshot="$1" rules
-    rules=$(forward_rules_file)
-    forward_prepare_dir || return 1
-    cp -f "$snapshot" "$rules" || return 1
-    chmod 600 "$rules" || return 1
-    if [ "$(forward_rule_count)" -eq 0 ]; then forward_teardown; else forward_apply_current; fi
-}
-
-forward_mutation_finish() {
-    local snapshot="$1" rc=0
-    if [ "$(forward_rule_count)" -eq 0 ]; then
-        forward_teardown || rc=$?
+# 候选文件与旧规则分离，DNS 失败不碰现网。回滚按已保存的地址执行，不再次依赖 DNS。
+forward_commit_plan() {
+    local candidate="$1" mode="$2" dir backup active rc=0 af tool
+    dir=$(forward_dir)
+    forward_validate_rules_file "$candidate" || return 1
+    forward_check_ports "$candidate" || return 1
+    mktemp_pd active
+    forward_compile "$candidate" "$dir/active" "$mode" > "$active" || return 1
+    if [ "$mode" = refresh ] && cmp -s "$dir/active" "$active"; then return 0; fi
+    for af in 4 6; do
+        grep -q "^[^|]*|$af|" "$active" || continue
+        tool=iptables; [ "$af" = 4 ] || tool=ip6tables
+        command -v "$tool" >/dev/null && command -v "$tool-restore" >/dev/null ||
+            { err "请先安装 $tool 和 $tool-restore"; return 1; }
+        forward_kernel "$af" check || return 1
+    done
+    make_recovery_dir backup || return 1
+    cp -p "$dir/rules" "$backup/rules" || return 1
+    # 从经过校验的声明重建旧计划，缓存只提供已核实的 DNS 地址。
+    forward_compile "$backup/rules" "$dir/active" restore > "$backup/active" ||
+        { err "无法确认旧目标地址，已停止变更"; return 1; }
+    if [ -s "$candidate" ]; then
+        forward_apply_current "$candidate" "$active" || rc=$?
     else
-        forward_apply_current || rc=$?
+        forward_teardown || rc=$?
     fi
-    if [ "$rc" -ne 0 ]; then
-        err "端口转发变更失败，正在恢复原状态"
-        forward_restore_snapshot "$snapshot" || err "端口转发回滚不完整，请立即检查"
-        return "$rc"
+    [ "$rc" != 0 ] || return 0
+    err "端口转发变更失败，正在恢复旧规则"
+    if [ -s "$backup/rules" ]; then
+        forward_apply_current "$backup/rules" "$backup/active" || retain_recovery "$backup"
+    else
+        forward_teardown || retain_recovery "$backup"
     fi
+    return "$rc"
 }
 
-forward_add_rule() {
-    local name="$1" proto="$2" listen="$3" target="$4" target_port="$5" id rules snapshot
-    forward_prepare_dir || return 1
-    [ "$(forward_rule_count)" -lt 100 ] || { err "端口转发规则最多 100 条"; return 1; }
-    forward_validate_candidate "" "$name" "$proto" "$listen" "$target" "$target_port" || return 1
-    id=$(forward_next_id) || return 1
-    rules=$(forward_rules_file); mktemp_pd snapshot; cp -f "$rules" "$snapshot" || return 1
-    forward_rule_upsert "$id" "$id|1|$proto|$listen|$target|$target_port|$name" || return 1
-    forward_mutation_finish "$snapshot" || return 1
-    info "端口转发已添加: $id  $proto :$listen -> $target:$target_port"
-}
-
-forward_update_rule() {
-    local id="$1" name="$2" proto="$3" listen="$4" target="$5" target_port="$6" old enabled rules snapshot
-    forward_validate_id "$id" || return 1
-    old=$(forward_rule_line "$id") || { err "未找到端口转发: $id"; return 1; }
-    IFS='|' read -r _ enabled _ _ _ _ _ <<< "$old"
-    forward_validate_candidate "$id" "$name" "$proto" "$listen" "$target" "$target_port" || return 1
-    rules=$(forward_rules_file); mktemp_pd snapshot; cp -f "$rules" "$snapshot" || return 1
-    forward_rule_upsert "$id" "$id|$enabled|$proto|$listen|$target|$target_port|$name" || return 1
-    forward_mutation_finish "$snapshot" || return 1
-    info "端口转发已更新: $id"
-}
-
-forward_set_rule_enabled() {
-    local id="$1" enabled="$2" old _ old_enabled proto listen target target_port name rules snapshot
-    forward_validate_id "$id" || return 1
-    case "$enabled" in 0|1) ;; *) err "启用状态无效"; return 1 ;; esac
-    old=$(forward_rule_line "$id") || { err "未找到端口转发: $id"; return 1; }
-    IFS='|' read -r _ old_enabled proto listen target target_port name <<< "$old"
-    [ "$old_enabled" != "$enabled" ] || { info "端口转发状态未变化"; return 0; }
-    if [ "$enabled" = 1 ]; then
-        forward_validate_candidate "$id" "$name" "$proto" "$listen" "$target" "$target_port" || return 1
+forward_change() {
+    local action="$1" id="$2" expected="${3:-}" rules old="" line="" enabled=1 candidate mode=edit
+    local name="${4:-}" proto="${5:-}" listen="${6:-}" host="${7:-}" dest="${8:-}" family="${9:-}"
+    rules=$(forward_rules_file)
+    if [ "$action" = refresh ]; then
+        [ -s "$rules" ] || return 0
+        awk -F'|' '$2==1 && $5 ~ /[a-zA-Z]/ && $5 !~ /:/ {found=1} END{exit !found}' "$rules" || return 0
+    elif [ "$action" = repair ] && [ ! -s "$rules" ]; then
+        warn "暂无需要修复的转发规则"; return 0
     fi
-    rules=$(forward_rules_file); mktemp_pd snapshot; cp -f "$rules" "$snapshot" || return 1
-    forward_rule_upsert "$id" "$id|$enabled|$proto|$listen|$target|$target_port|$name" || return 1
-    forward_mutation_finish "$snapshot" || return 1
-    [ "$enabled" = 1 ] && info "端口转发已启用: $id" || info "端口转发已停用: $id"
-}
-
-forward_delete_rule() {
-    local id="$1" rules snapshot
-    forward_validate_id "$id" || return 1
-    forward_rule_line "$id" >/dev/null || { err "未找到端口转发: $id"; return 1; }
-    rules=$(forward_rules_file); mktemp_pd snapshot; cp -f "$rules" "$snapshot" || return 1
-    forward_rule_remove_record "$id" || return 1
-    forward_mutation_finish "$snapshot" || return 1
-    info "端口转发已删除: $id"
-}
-
-forward_repair_rules() {
-    [ "$(forward_rule_count)" -gt 0 ] || { warn "没有端口转发规则"; return 0; }
-    forward_apply_current || return 1
-    info "端口转发规则已重新生成并加载"
+    forward_assert_owned || return 1
+    if [ "$action" = add ]; then
+        command -v nft >/dev/null 2>&1 || { err "缺少 nftables，无法创建转发"; return 1; }
+        forward_prepare_dir || return 1
+    fi
+    forward_validate_rules_file "$rules" || return 1
+    if [ -n "$id" ]; then
+        forward_validate_id "$id" || return 1
+        old=$(forward_rule_line "$id") || return 1
+        [ "$expected" = "$old" ] || { err "规则已变化，请重新选择"; return 1; }
+        IFS='|' read -r _ enabled _ <<< "$old"
+    fi
+    case "$action" in
+        add|modify)
+            if [ "$action" = add ]; then id=$(forward_next_id) || return 1; fi
+            forward_validate_name "$name" && forward_validate_proto "$proto" && forward_port_pair "$listen" "$dest" &&
+                forward_validate_family "$host" "$family" || return 1
+            line="$id|$enabled|$proto|$listen|$host|$dest|$name|$family" ;;
+        toggle)
+            if [ "$enabled" = 1 ]; then enabled=0; else enabled=1; fi
+            line="$id|$enabled|${old#*|*|}" ;;
+        delete) ;;
+        refresh|repair) mode="$action" ;;
+        *) return 1 ;;
+    esac
+    mktemp_pd candidate
+    PF_REPLACEMENT="$line" awk -F'|' -v id="$id" -v action="$action" '
+        $1==id && action=="delete" {next}
+        $1==id && (action=="toggle" || action=="modify") {print ENVIRON["PF_REPLACEMENT"]; next}
+        {print}
+        END {if(action=="add") print ENVIRON["PF_REPLACEMENT"]}
+    ' "$rules" > "$candidate" || return 1
+    forward_commit_plan "$candidate" "$mode" || return 1
+    if [ "$action" != refresh ]; then
+        info "端口转发已更新，实际可用性请用客户端验证"
+        if [ ! -s "$candidate" ]; then info "保留当前内核转发开关，避免影响其他服务"; fi
+    fi
 }
 
 forward_remove_all() {
@@ -6561,6 +6849,11 @@ doctor_run() {
         doctor_add public_ip warn "未得到一致的公网地址；配置输出将被拒绝"
     fi
     for i in $ALL_PROTOS; do doctor_protocol "$i"; done
+    if [ -s "$(forward_rules_file)" ]; then
+        local pf_result
+        if pf_result=$(forward_runtime_status); then doctor_add forward ok "$pf_result"
+        else doctor_add forward fail "$pf_result"; fi
+    fi
     if [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)" = bbr ]; then
         doctor_add bbr ok "BBR 正在运行"
     else
@@ -6666,6 +6959,7 @@ pd_static_self_test() {
         hy2_get_version hy2_download hy2_configure hy2_output validate_hy2_hop \
         vless_get_version vless_download vless_configure vless_output \
         anytls_backend anytls_get_version anytls_download anytls_configure anytls_service_args anytls_output \
+        forward_change forward_runtime_load forward_compile forward_check_live menu_forwarding \
         github_release_version release_failure_hint transaction_restore retain_recovery menu_config_output \
         check_updates inspect_update menu_update_center manager_latest_version stage_protocol_binary shadowtls_installed_version \
         doctor_run doctor_protocol doctor_protocol_extra; do
@@ -7126,97 +7420,125 @@ menu_view() {
 }
 
 forward_show_rules() {
-    local rules id enabled proto listen target target_port name extra status
+    local rules id enabled proto listen target dest name family line status traffic bytes index=0
     rules=$(forward_rules_file)
+    PF_LINES=()
     ui_page '端口转发'
     status=$(forward_runtime_status || true)
     printf '  运行状态  %b%s%b\n' "$BOLD" "$status" "$RESET"
-    if [ ! -f "$rules" ] || [ "$(forward_rule_count)" -eq 0 ]; then
-        echo -e "  ${DIM}暂无端口转发${RESET}"
-        return 0
-    fi
-    while IFS='|' read -r id enabled proto listen target target_port name extra; do
-        [ -n "$id" ] || continue
-        status="${DIM}已停用${RESET}"; [ "$enabled" = 1 ] && status="${GREEN}已启用${RESET}"
-        printf '  %s %s (%s) %b\n' "$id" "$name" "$proto" "$status"
-        printf '    :%s -> %s:%s\n' "$listen" "$target" "$target_port"
+    if [ ! -s "$rules" ]; then echo '  暂无端口转发'; return 0; fi
+    traffic=$(forward_traffic)
+    while IFS= read -r line; do
+        IFS='|' read -r id enabled proto listen target dest name family <<< "$line"
+        index=$((index+1)); PF_LINES[$index]="$line"
+        status="已停用"; [ "$enabled" != 1 ] || status="已启用"
+        case "${family:-4}" in 4) family=IPv4 ;; 6) family=IPv6 ;; dual) family=双栈 ;; esac
+        case "$proto" in tcp) proto=TCP ;; udp) proto=UDP ;; both) proto=TCP+UDP ;; esac
+        bytes=$(awk -v key="$id" '$1==key {v=$2; i=1; split("B KiB MiB GiB TiB",u); while(v>=1024 && i<5){v/=1024;i++} printf "%.1f %s",v,u[i]}' <<< "$traffic")
+        [[ "$target" != *:* ]] || target="[$target]"
+        printf '  [%d] %s   %s  %s  %s\n      :%s → %s:%s   %s\n' "$index" "$name" "$family" "$proto" "$status" "$listen" "$target" "$dest" "${bytes:-—}"
     done < "$rules"
+    echo '  流量为双向合计，规则重建或重启后清零。'
 }
 
+menu_forward_target_port() { forward_port_pair "$PF_LISTEN" "$1"; }
+
 menu_forward_prompt_fields() {
-    local pc
+    local pc af
     menu_field PF_NAME "名称" "${1:-}" forward_validate_name || return $?
     echo '  协议: [1] TCP  [2] UDP  [3] TCP+UDP'
     case "${2:-tcp}" in tcp) pc=1 ;; udp) pc=2 ;; both) pc=3 ;; esac
     printf '  选择 [%s]: ' "$pc"
     menu_choice pc "1 2 3 B" "$pc" || return $?
     case "$pc" in 1) PF_PROTO=tcp ;; 2) PF_PROTO=udp ;; 3) PF_PROTO=both ;; esac
-    menu_field PF_LISTEN "入口端口" "${3:-}" validate_port "入口" || return $?
-    menu_field PF_TARGET "目标固定 IPv4" "${4:-}" forward_validate_ipv4 || return $?
-    menu_field PF_TARGET_PORT "目标端口" "${5:-}" validate_port "目标" || return $?
+    menu_field PF_LISTEN "入口端口或范围" "${3:-}" forward_ports || return $?
+    menu_field PF_TARGET "目标 IPv4 / IPv6 / 域名" "${4:-}" forward_validate_host || return $?
+    if forward_is_domain "$PF_TARGET"; then
+        af="${6:-4}"; [ "$af" != dual ] || af=3
+        ui_prompt "解析与入口 [4] IPv4  [6] IPv6  [3] 双栈，默认 $af"
+        menu_choice af "4 6 3 B" "$af" || return $?
+        PF_FAMILY="$af"; [ "$af" != 3 ] || PF_FAMILY=dual
+    elif [[ "$PF_TARGET" = *:* ]]; then PF_FAMILY=6
+    else PF_FAMILY=4; fi
+    menu_field PF_TARGET_PORT "目标端口或等长范围" "${5:-}" menu_forward_target_port || return $?
 }
 
-menu_forward_add() {
-    local confirm
-    menu_forward_prompt_fields || return $?
-    echo -e "  ${YELLOW}将创建: $PF_PROTO :$PF_LISTEN → $PF_TARGET:$PF_TARGET_PORT${RESET}"
-    echo -ne "  确认？输入 yes: "; read -r confirm
+menu_forward_edit() {
+    local line="${1:-}" id="" enabled proto listen target dest name family confirm action=add
+    if [ -n "$line" ]; then
+        IFS='|' read -r id enabled proto listen target dest name family <<< "$line"
+        action=modify
+        menu_forward_prompt_fields "$name" "$proto" "$listen" "$target" "$dest" "$family" || return $?
+    else
+        menu_forward_prompt_fields || return $?
+    fi
+    printf '  %s  %s  :%s → %s  目标端口 %s  地址族 %s\n' "$PF_NAME" "$PF_PROTO" "$PF_LISTEN" "$PF_TARGET" "$PF_TARGET_PORT" "$PF_FAMILY"
+    if [ "$PF_FAMILY" != 4 ]; then warn "启用 IPv6 转发可能影响依赖路由器通告的网络，请先核对路由。"; fi
+    ui_prompt '输入 yes 确认'
+    read -r confirm || confirm=""
     [ "$confirm" = yes ] || { _PD_MENU_CANCELLED=1; return 2; }
-    run_write_locked forward_add_rule "$PF_NAME" "$PF_PROTO" "$PF_LISTEN" "$PF_TARGET" "$PF_TARGET_PORT"
+    run_write_locked forward_change "$action" "$id" "$line" "$PF_NAME" "$PF_PROTO" "$PF_LISTEN" "$PF_TARGET" "$PF_TARGET_PORT" "$PF_FAMILY"
 }
 
-menu_forward_modify() {
-    local id line enabled proto listen target target_port name confirm
-    forward_show_rules
-    menu_field id "转发编号（例如 pf0001）" "" forward_validate_id || return $?
-    line=$(forward_rule_line "$id") || { warn "未找到端口转发: $id"; return 1; }
-    IFS='|' read -r _ enabled proto listen target target_port name <<< "$line"
-    menu_forward_prompt_fields "$name" "$proto" "$listen" "$target" "$target_port" || return $?
-    echo -ne "  确认修改？输入 yes: "; read -r confirm
-    [ "$confirm" = yes ] || { _PD_MENU_CANCELLED=1; return 2; }
-    run_write_locked forward_update_rule "$id" "$PF_NAME" "$PF_PROTO" "$PF_LISTEN" "$PF_TARGET" "$PF_TARGET_PORT"
+forward_probe() {
+    local key="$1" id af proto listen addr dest host ok=0 failed=0
+    forward_check_live "$(forward_dir)" || { warn "请先检查并修复规则"; return 1; }
+    while IFS='|' read -r id af proto listen addr dest host; do
+        [ "$id" = "$key" ] || continue
+        if [ "$proto" = udp ]; then warn "IPv$af UDP 请使用真实客户端验证"; continue; fi
+        ok=1
+        if timeout 4 bash -c 'exec 3<>"/dev/tcp/$1/$2"' pd-tcp "$addr" "${dest%-*}" 2>/dev/null; then
+            info "IPv$af 目标 TCP 首端口可连接"
+        else err "IPv$af 目标 TCP 首端口连接失败"; failed=1; fi
+    done < "$(forward_dir)/active"
+    [ "$ok" != 0 ] || info "没有已启用的 TCP 目标"
+    echo '  此检查不验证入口、整个端口段或代理握手。'
+    return "$failed"
 }
 
-menu_forward_toggle() {
-    local id line enabled action
-    forward_show_rules
-    menu_field id "转发编号（例如 pf0001）" "" forward_validate_id || return $?
-    line=$(forward_rule_line "$id") || { warn "未找到端口转发: $id"; return 1; }
-    IFS='|' read -r _ enabled _ <<< "$line"
-    if [ "$enabled" = 1 ]; then action=0; else action=1; fi
-    run_write_locked forward_set_rule_enabled "$id" "$action"
-}
-
-menu_forward_delete() {
-    local id confirm
-    forward_show_rules
-    menu_field id "转发编号（例如 pf0001）" "" forward_validate_id || return $?
-    forward_rule_line "$id" >/dev/null || { warn "未找到端口转发: $id"; return 1; }
-    echo -ne "  确认删除 $id？输入 yes: "; read -r confirm
-    [ "$confirm" = yes ] || { _PD_MENU_CANCELLED=1; return 2; }
-    run_write_locked forward_delete_rule "$id"
+menu_forward_rule() {
+    local line="$1" id enabled proto listen target dest name family op confirm label=启用
+    IFS='|' read -r id enabled proto listen target dest name family <<< "$line"
+    [ "$enabled" != 1 ] || label=停用
+    ui_page "$name · $id"
+    printf '  %s  :%s → %s  目标端口 %s\n' "$proto" "$listen" "$target" "$dest"
+    if [ -f "$(forward_dir)/active" ]; then
+        awk -F'|' -v id="$id" '$1==id && !seen[$2]++ {print "  IPv"$2"  " $5}' "$(forward_dir)/active"
+    fi
+    ui_pair 1 修改 2 "$label"
+    ui_pair 3 删除 4 '测试目标 TCP 首端口'
+    ui_nav; ui_prompt
+    menu_choice op "1 2 3 4 B" || return $?
+    case "$op" in
+        1) menu_forward_edit "$line" ;;
+        2) run_write_locked forward_change toggle "$id" "$line" ;;
+        3)
+            ui_prompt "删除 $id？输入 yes"
+            read -r confirm || confirm=""
+            [ "$confirm" = yes ] || { _PD_MENU_CANCELLED=1; return 2; }
+            run_write_locked forward_change delete "$id" "$line" ;;
+        4) forward_probe "$id" ;;
+    esac
 }
 
 menu_forwarding() {
     local cc
+    local -a PF_LINES
     while true; do
         forward_show_rules
-        ui_section '规则管理'
-        ui_pair 1 添加转发 2 修改转发
-        ui_pair 3 '启用 / 停用' 4 删除转发 "$RED"
-        ui_option 5 检查并修复规则
-        ui_nav 返回主菜单
-        ui_prompt
-        menu_choice cc "1 2 3 4 5 B" "" || return $?
+        ui_section '输入序号管理规则'
+        ui_pair A 添加转发 R '检查并修复 / 刷新域名'
+        ui_nav 返回主菜单; ui_prompt
+        IFS= read -r cc || return 2
         case "$cc" in
-            1) menu_action menu_forward_add ;;
-            2) menu_action menu_forward_modify ;;
-            3) menu_action menu_forward_toggle ;;
-            4) menu_action menu_forward_delete ;;
-            5) menu_action run_write_locked forward_repair_rules ;;
-            [Bb]) return 0 ;;
-            [Qq]) info "再见 👋"; exit 0 ;;
-            *) warn "无效选择" ;;
+            a|A) menu_action menu_forward_edit ;;
+            r|R) menu_action run_write_locked forward_change repair "" ;;
+            b|B) return 0 ;;
+            q|Q) info "已退出"; exit 0 ;;
+            *)
+                if [[ "$cc" =~ ^[1-9][0-9]{0,2}$ ]] && [ -n "${PF_LINES[$cc]:-}" ]; then
+                    menu_action menu_forward_rule "${PF_LINES[$cc]}"
+                else warn "请选择有效的规则序号"; fi ;;
         esac
     done
 }
@@ -7348,7 +7670,7 @@ validate_cli_arity() {
     case "$action" in
         --install|-i|--uninstall|-r|--upgrade|-u|--restart|--stop|--start|--log|-l|--config|-c)
             [ "$#" -eq 2 ] || cli_usage_error "$action 需要且只接受一个协议参数" ;;
-        --config-all|--show|--status|-s|--export|--bbr|--bbrv3|--check-update|--update|--self-test)
+        --config-all|--show|--status|-s|--export|--forward-refresh|--bbr|--bbrv3|--check-update|--update|--self-test)
             [ "$#" -eq 1 ] || cli_usage_error "$action 不接受额外参数" ;;
         --doctor)
             [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && [ "${2:-}" = --json ]; } \
@@ -7455,6 +7777,8 @@ case "${1:-}" in
     --doctor)
         if [ "${2:-}" = --json ]; then doctor_run 1; else doctor_run 0; fi
         exit $? ;;
+    --forward-refresh)
+        check_root; run_write_locked forward_change refresh ""; exit $? ;;
     --export)
         check_root; run_write_locked run_export; exit $? ;;
     --bbr)
