@@ -1906,10 +1906,11 @@ test_service_listener_uses_ss_family_filters() {
     family_is yes ipv6
 }
 
-test_xray_socket_evidence() {
-    local row='LISTEN 0 4096 *:443 *:* users:(("xray",pid=4242,fd=3))' detail rc
+test_dual_socket_evidence() {
+    local row detail rc svc proto
     systemctl() { echo 4242; }
     ss() {
+        [[ " $* " == *" $expected_flag "* ]] || return 1
         case " $* " in
             *' -4 '*) return 0 ;;
             *' -6 '*'-e '*) [ "$detail" != unavailable ] || return 1; echo "$detail" ;;
@@ -1917,17 +1918,54 @@ test_xray_socket_evidence() {
             *) return 1 ;;
         esac
     }
-    detail="$row ino:123 sk:45 v6only:0"
-    [ "$(service_port_family_probe 443 tcp xray ipv4)" = 1 ]
-    [ "$(service_port_family_probe 443 tcp xray ipv6)" = 1 ]
-    if service_port_family_probe 443 tcp snell ipv4 >/dev/null; then return 1; fi
-    detail="${row/\*:443/[::]:443} v6only:1"
-    [ "$(service_port_family_probe 443 tcp xray ipv4)" = 0 ]
-    for detail in "$row" unavailable "${row/4242/42421} v6only:0" "${row/:443/:1443} v6only:0" \
-        "$row v6only:0 v6only:1" "$row v6only:0"$'\n'"$row v6only:1"; do
-        rc=0
-        service_port_family_probe 443 tcp xray ipv4 >/dev/null || rc=$?
-        [ "$rc" = 2 ]
+    local expected_flag
+    for svc in xray snell hysteria2; do
+        proto=tcp; expected_flag=-ltnp
+        row='LISTEN 0 4096 *:443 *:* users:(("demo",pid=4242,fd=3))'
+        if [ "$svc" = hysteria2 ]; then
+            proto=udp; expected_flag=-lunp
+            row='UNCONN 0 0 *:443 *:* users:(("hysteria",pid=4242,fd=4))'
+        fi
+        detail="$row ino:123 sk:45 v6only:0"
+        [ "$(service_port_family_probe 443 "$proto" "$svc" ipv4)" = 1 ]
+        [ "$(service_port_family_probe 443 "$proto" "$svc" ipv6)" = 1 ]
+        PD_EFFECTIVE_LISTEN_FAMILY=dual verify_and_record_listen_families demo 443 "$proto" "$svc" verify_only
+        detail="${row/\*:443/[::]:443} v6only:1"
+        [ "$(service_port_family_probe 443 "$proto" "$svc" ipv4)" = 0 ]
+        if PD_EFFECTIVE_LISTEN_FAMILY=dual verify_and_record_listen_families demo 443 "$proto" "$svc" verify_only 2>/dev/null; then return 1; fi
+        for detail in "$row" unavailable "${row/4242/42421} v6only:0" "${row/:443/:1443} v6only:0" \
+            "$row v6only:0 v6only:1" "$row v6only:0"$'\n'"$row v6only:1"; do
+            rc=0
+            service_port_family_probe 443 "$proto" "$svc" ipv4 >/dev/null || rc=$?
+            [ "$rc" = 2 ]
+        done
+    done
+    detail="$row v6only:0"
+    rc=0
+    service_port_family_probe 443 udp snell ipv4 >/dev/null || rc=$?
+    [ "$rc" = 2 ]
+}
+
+test_hy2_listen_config() {
+    local dir="$TEST_ROOT/hy2-listen" family expected PD_OPT_HY2_HOP_RANGE="" PD_OPT_HY2_HOP=0
+    mkdir -p "$dir"
+    pdir() { echo "$dir"; }
+    check_nftables() { return 0; }
+    ss() { :; }
+    openssl() { touch "$dir/cert.crt" "$dir/cert.key"; }
+    has_ipv6() { return 0; }
+    bindv6only_value() { echo 0; }
+    for family in ipv4 ipv6 dual auto; do
+        PD_LISTEN_FAMILY="$family" prepare_listen_family
+        case "$family" in
+            ipv4) expected=0.0.0.0:443 ;;
+            ipv6) expected='[::]:443' ;;
+            *) expected=:443 ;;
+        esac
+        for PD_OPT_HY2_HOP in 0 3; do
+            hy2_configure 443 demo >/dev/null
+            grep -Fxq "listen: \"$expected\"" "$dir/config.yaml"
+        done
     done
 }
 
@@ -3802,7 +3840,8 @@ run_test "manager updates only to a newer version and never touches services" te
 run_test "argv credential units are private and sandboxed" test_sensitive_units_are_mode_600_and_sandboxed
 run_test "script entry applies umask 077" test_entry_umask_is_private
 run_test "doctor JSON remains read-only" test_doctor_json_is_read_only
-run_test "Xray dual-stack requires per-socket evidence on the same PID and port" test_xray_socket_evidence
+run_test "Xray, Snell and HY2 require matching dual-stack socket evidence" test_dual_socket_evidence
+run_test "HY2 listen addresses for all families with and without hopping" test_hy2_listen_config
 run_test "VLESS uses chosen SNI consistently in QR, URI and dual-stack exports" test_vless_sni_outputs
 run_test "VLESS legacy settings preserve the previous client name" test_vless_legacy_default
 run_test "VLESS validates targets, SNI lists and fingerprints before probing" test_vless_input_rules

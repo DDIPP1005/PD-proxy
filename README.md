@@ -3,7 +3,7 @@
 > 一个 `pd` 命令，部署和管理 Snell、Hysteria2、VLESS Reality 与 IPv4 / IPv6 端口转发。
 
 <p>
-  <kbd>v4.3.1</kbd>
+  <kbd>v4.3.2</kbd>
   <kbd>Debian / Ubuntu</kbd>
   <kbd>amd64 / arm64</kbd>
   <kbd>Surge / Shadowrocket</kbd>
@@ -23,6 +23,10 @@
 | Snell + ShadowTLS | `snell` | TCP | Surge | ShadowTLS v2 / v3，可后续启用、修改或关闭 |
 | Hysteria2 | `hy2` | UDP | Surge、Shadowrocket | 支持端口跳跃 |
 | VLESS Reality | `vless` | TCP | 支持 REALITY + Vision 的客户端 | Reality + TCP Vision |
+
+### 双栈监听
+
+v4.3.2 对 Snell 和 Xray 的 TCP 监听、Hysteria2 的 UDP 监听核对进程、端口和套接字的 `v6only` 标记。Hysteria2 在双栈模式下使用 `:端口`，仅 IPv6 模式使用 `[::]:端口`。若无法确认两种地址族，双栈安装仍会回滚。升级管理脚本不会自动切换已有 IPv4 节点。公网 IPv6 还需要相应的路由和防火墙放行。
 
 ## 快速开始
 
@@ -80,7 +84,7 @@ sudo env PD_SNELL_MAJOR=6 PD_SNELL_V6_MODE=unshaped \
 >
 > 从 v4.2.9 起，脚本不再管理 AnyTLS。更新脚本会保留原服务、配置、证书和防火墙记录。新导出文件仅包含当前支持的协议。如果仍需管理或卸载旧服务，请先使用 [v4.2.8 脚本](https://github.com/DDIPP1005/PD-proxy/blob/6bd13551ff5a4d722e38bbb488db83c53925fd85/install.sh) 处理。
 
-本版改动与升级注意事项见 [v4.3.1 发布说明](RELEASE_NOTES.md)。
+本版改动与升级注意事项见 [v4.3.2 发布说明](RELEASE_NOTES.md)。
 
 ## 交互界面
 
@@ -89,7 +93,7 @@ sudo env PD_SNELL_MAJOR=6 PD_SNELL_V6_MODE=unshaped \
 宽屏首页示例
 
 ```text
-  PD-proxy    管理脚本 v4.3.1
+  PD-proxy    管理脚本 v4.3.2
 
   服务概览
   协议              状态        端口     服务端版本

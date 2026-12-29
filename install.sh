@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-# PD-proxy — 多协议代理一键部署脚本 v4.3.1
+# PD-proxy — 多协议代理一键部署脚本 v4.3.2
 # 协议: Snell v4/v5/v6（ShadowTLS 可选）| Hysteria2 | VLESS Reality
 # 仓库: https://github.com/DDIPP1005/PD-proxy
 # ============================================================
@@ -13,7 +13,7 @@ umask 077
 # bash 4.0+ 必需（关联数组）
 [ "${BASH_VERSINFO[0]:-0}" -ge 4 ] || { echo "需要 Bash 4.0+（Debian/Ubuntu 默认满足；macOS /bin/bash 3.2 不支持），当前: ${BASH_VERSION:-unknown}" >&2; exit 1; }
 
-VERSION="4.3.1"
+VERSION="4.3.2"
 DEFAULT_SCRIPT_URL="https://raw.githubusercontent.com/DDIPP1005/PD-proxy/main/install.sh"
 SCRIPT_URL="${PD_SCRIPT_URL:-$DEFAULT_SCRIPT_URL}"
 _PD_SCRIPT_SOURCE="${BASH_SOURCE[0]}"
@@ -1197,28 +1197,29 @@ service_port_family_probe() {
         }
         END { exit found ? 0 : 1 }
     '; then
-        # Xray may use a single dual-stack TCP socket. Only its per-socket
-        # flag is evidence here, never the host-wide bindv6only default.
-        if [ "$service" = xray ] && [ "$transport" = tcp ]; then
-            sockets=$(ss -H -6 -ltnp -e 2>/dev/null) || return 2
-            awk -v pid="$pid" -v port="$port" '
-                $4 == "[::]:" port || $4 == ":::" port || $4 == "*:" port {
-                    if ($0 !~ ("pid=" pid "([,)]|$)")) next
-                    matches++
-                    for (i=6; i<=NF; i++) {
-                        if ($i == "v6only:0") dual++
-                        if ($i == "v6only:1") single++
-                    }
+        # A single IPv6 wildcard may accept IPv4 too. Require an unambiguous
+        # per-socket flag for the same service PID, transport and port.
+        case "$service:$transport" in
+            xray:tcp|snell:tcp|hysteria2:udp) ;;
+            *) return 2 ;;
+        esac
+        sockets=$(ss -H -6 "$flag" -e 2>/dev/null) || return 2
+        awk -v pid="$pid" -v port="$port" '
+            $4 == "[::]:" port || $4 == ":::" port || $4 == "*:" port {
+                if ($0 !~ ("pid=" pid "([,)]|$)")) next
+                matches++
+                for (i=6; i<=NF; i++) {
+                    if ($i == "v6only:0") dual++
+                    if ($i == "v6only:1") single++
                 }
-                END {
-                    if (matches == 1 && dual == 1 && !single) print 1
-                    else if (matches == 1 && single == 1 && !dual) print 0
-                    else exit 2
-                }
-            ' <<< "$sockets" || return 2
-            return 0
-        fi
-        return 2
+            }
+            END {
+                if (matches == 1 && dual == 1 && !single) print 1
+                else if (matches == 1 && single == 1 && !dual) print 0
+                else exit 2
+            }
+        ' <<< "$sockets" || return 2
+        return 0
     else
         printf '0\n'
     fi
@@ -3124,7 +3125,13 @@ hy2_download() {
 hy2_configure() {
     local port="$1" pass="$2"
     local listen
-    listen=$(listen_endpoint "$port")
+    # Hysteria2 binds [::]:port as IPv6-only. An empty host requests
+    # dual stack, which must still pass the post-start socket checks.
+    if [ "${PD_EFFECTIVE_LISTEN_FAMILY:-}" = dual ]; then
+        listen=":$port"
+    else
+        listen=$(listen_endpoint "$port")
+    fi
     validate_hy2_hop
     if [ "$PD_OPT_HY2_HOP" -ge 3 ] 2>/dev/null; then
         if ! check_nftables; then
@@ -3147,8 +3154,6 @@ hy2_configure() {
                 warn "跳跃端口 $hp 已被占用，端口跳跃可能不可用"
             fi
         done
-        # Hysteria2 只监听主端口，额外端口通过 nft redirect 转发到主端口。
-        listen=$(listen_endpoint "$port")
         info "端口跳跃: ${port}-${last_port} (${PD_OPT_HY2_HOP} 个端口)"
     fi
     atomic_write_file "$(pdir hy2)/config.yaml" 600 <<EOF
