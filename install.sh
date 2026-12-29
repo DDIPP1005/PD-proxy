@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-# PD-proxy — 多协议代理一键部署脚本 v4.3.0
+# PD-proxy — 多协议代理一键部署脚本 v4.3.1
 # 协议: Snell v4/v5/v6（ShadowTLS 可选）| Hysteria2 | VLESS Reality
 # 仓库: https://github.com/DDIPP1005/PD-proxy
 # ============================================================
@@ -13,7 +13,7 @@ umask 077
 # bash 4.0+ 必需（关联数组）
 [ "${BASH_VERSINFO[0]:-0}" -ge 4 ] || { echo "需要 Bash 4.0+（Debian/Ubuntu 默认满足；macOS /bin/bash 3.2 不支持），当前: ${BASH_VERSION:-unknown}" >&2; exit 1; }
 
-VERSION="4.3.0"
+VERSION="4.3.1"
 DEFAULT_SCRIPT_URL="https://raw.githubusercontent.com/DDIPP1005/PD-proxy/main/install.sh"
 SCRIPT_URL="${PD_SCRIPT_URL:-$DEFAULT_SCRIPT_URL}"
 _PD_SCRIPT_SOURCE="${BASH_SOURCE[0]}"
@@ -43,8 +43,9 @@ PD-proxy v${VERSION} — 多协议代理一键部署
   pd --restart    <协议>   重启
   pd --stop/start <协议>   停止/启动
   pd --log        <协议>   日志  pd --config    <协议> 配置
-  pd --config-all          全部配置  pd --export   导出
-  pd --status              本地状态（不查公网 IP）  pd --show  详情
+  pd --config-all          逐项输出配置，部分失败返回非零
+  pd --export              完整导出，失败时保留旧文件
+  pd --status              本地状态（不查公网 IP）  pd --show  状态与全部配置
   pd --doctor [--json]     只读诊断（不代表真实客户端验收）
   pd --update              只更新管理脚本，代理服务继续运行
   pd --remove-all [--yes]  预检并卸载协议、转发和管理脚本（--yes 免确认）
@@ -222,7 +223,9 @@ validate_https_url() {
 }
 
 curl_https() {
-    if [ "${_PD_VERSION_QUERY:-0}" = 1 ]; then
+    if [ "${_PD_IP_QUERY:-0}" = 1 ]; then
+        command curl -q --proto '=https' --proto-redir '=https' "$@"
+    elif [ "${_PD_VERSION_QUERY:-0}" = 1 ]; then
         command curl -q --proto '=https' --proto-redir '=https' "$@" --retry 0 --connect-timeout 3 --max-time 10
     else
         command curl --proto '=https' --proto-redir '=https' "$@"
@@ -507,44 +510,63 @@ valid_ipv6() {
     fi
 }
 
+# 并发请求，共用同一轮等待时间。只有完整成功且格式正确的响应参与比较。
 fetch_public_ip() {
-    local family="$1" validator="$2" url ip first="" replies=0
-    for url in "https://ifconfig.me/ip" "https://api.ipify.org" "https://icanhazip.com"; do
-        ip=$(curl_https "-${family}" -fsS --connect-timeout 2 --max-time 5 "$url" 2>/dev/null) || continue
-        ip=${ip%$'\r'}
-        if [ -n "$ip" ] && "$validator" "$ip"; then
-            replies=$((replies + 1))
-            if [ -z "$first" ]; then
-                first="$ip"
-            elif [ "$ip" != "$first" ]; then
-                warn "公网 IPv${family} 来源结果不一致，已拒绝使用自动探测地址" >&2
-                return 2
-            fi
+    local family="$1" validator="$2" limit="${3:-5}" url ip first="" conflict=0 _PD_IP_QUERY=1
+    while IFS= read -r ip; do
+        if [ -z "$first" ]; then first=$ip
+        elif [ "$first" != "$ip" ]; then conflict=1
         fi
-    done
-    [ "$replies" -gt 0 ] || return 1
+    done < <(
+        for url in https://ifconfig.me/ip https://api.ipify.org https://icanhazip.com; do
+            (
+                ip=$(curl_https "-${family}" -fsS --retry 0 --connect-timeout 2 --max-time "$limit" "$url" 2>/dev/null) || exit 1
+                ip=${ip%$'\r'}
+                "$validator" "$ip" && printf '%s\n' "$ip"
+            ) &
+        done
+        wait
+    )
+    if [ "$conflict" = 1 ]; then
+        warn "公网 IPv${family} 来源结果不一致，已拒绝使用自动探测地址" >&2
+        return 2
+    fi
+    [ -n "$first" ] || return 1
     printf '%s\n' "$first"
 }
 
+# 每次查看或导出只查询各地址族一次。失败不沿用旧地址，也不在同一轮反复等待。
+resolve_public_ips() {
+    local want4=0 want6=0 family address remaining
+    if [ "$1" = 1 ] && [ "${_PD_PENDING4:-0}" = 1 ]; then want4=1; _PD_PENDING4=0; fi
+    if [ "$2" = 1 ] && [ "${_PD_PENDING6:-0}" = 1 ]; then want6=1; _PD_PENDING6=0; fi
+    [ "$want4$want6" != 00 ] || return 0
+    # 从第一次探测起共享预算，后续协议需要另一地址族时不重新计时。
+    if [ -z "${_PD_IP_DEADLINE:-}" ]; then _PD_IP_DEADLINE=$((SECONDS + 5)); fi
+    remaining=$((_PD_IP_DEADLINE - SECONDS))
+    [ "$remaining" -gt 0 ] || { warn "公网地址探测已超时，跳过未验证的地址族" >&2; return 0; }
+    while read -r family address; do
+        case "$family" in 4) IP=$address ;; 6) IP6=$address ;; esac
+    done < <(
+        if [ "$want4" = 1 ]; then
+            ( address=$(fetch_public_ip 4 valid_ipv4 "$remaining") && printf '4 %s\n' "$address" ) &
+        fi
+        if [ "$want6" = 1 ]; then
+            ( address=$(fetch_public_ip 6 valid_ipv6 "$remaining") && printf '6 %s\n' "$address" ) &
+        fi
+        wait
+    )
+}
+
 get_ip() {
-    IP=""; IP6=""; PUBLIC_HOST=""
-    if [ -n "${PD_PUBLIC_HOST:-}" ]; then
-        validate_hostname "$PD_PUBLIC_HOST" "PD_PUBLIC_HOST"
-        PUBLIC_HOST="$PD_PUBLIC_HOST"
-    fi
-    if [ -n "${PD_PUBLIC_IPV4:-}" ]; then
-        valid_ipv4 "$PD_PUBLIC_IPV4" || die "PD_PUBLIC_IPV4 不是有效 IPv4 地址"
-        IP="$PD_PUBLIC_IPV4"
-    elif [ -z "$PUBLIC_HOST" ]; then
-        IP=$(fetch_public_ip 4 valid_ipv4 || true)
-    fi
-    if [ -n "${PD_PUBLIC_IPV6:-}" ]; then
-        valid_ipv6 "$PD_PUBLIC_IPV6" || die "PD_PUBLIC_IPV6 不是有效 IPv6 地址"
-        IP6="$PD_PUBLIC_IPV6"
-    elif [ -z "$PUBLIC_HOST" ]; then
-        IP6=$(fetch_public_ip 6 valid_ipv6 || true)
-    fi
-    return 0
+    IP="${PD_PUBLIC_IPV4:-}"; IP6="${PD_PUBLIC_IPV6:-}"; PUBLIC_HOST="${PD_PUBLIC_HOST:-}"
+    _PD_PENDING4=0; _PD_PENDING6=0; _PD_IP_DEADLINE=""
+    [ -z "$PUBLIC_HOST" ] || validate_hostname "$PUBLIC_HOST" PD_PUBLIC_HOST
+    if [ -n "$IP" ]; then valid_ipv4 "$IP" || die "PD_PUBLIC_IPV4 不是有效 IPv4 地址"
+    else _PD_PENDING4=1; fi
+    if [ -n "$IP6" ]; then valid_ipv6 "$IP6" || die "PD_PUBLIC_IPV6 不是有效 IPv6 地址"
+    else _PD_PENDING6=1; fi
+    if [ "${1:-}" != config ] && [ -z "$PUBLIC_HOST" ]; then resolve_public_ips 1 1; fi
 }
 
 get_mem() {
@@ -632,14 +654,7 @@ output_hosts() {
         OUTPUT_HOST4=$(format_proxy_host "$PUBLIC_HOST")
         return 0
     fi
-    # 设置域名后 get_ip 不预查 IP。单栈时只补查已确认监听的地址族，保留原 SNI。
-    if [ -n "${PUBLIC_HOST:-}" ]; then
-        if [ "$allow4" = 1 ] && [ -z "${IP:-}" ]; then
-            IP=$(fetch_public_ip 4 valid_ipv4) || { err "无法确认公网 IPv4，请设置 PD_PUBLIC_IPV4"; return 1; }
-        elif [ "$allow6" = 1 ] && [ -z "${IP6:-}" ]; then
-            IP6=$(fetch_public_ip 6 valid_ipv6) || { err "无法确认公网 IPv6，请设置 PD_PUBLIC_IPV6"; return 1; }
-        fi
-    fi
+    resolve_public_ips "$allow4" "$allow6"
     [ "$allow4" = 1 ] && [ -n "${IP:-}" ] && OUTPUT_HOST4=$(format_proxy_host "$IP")
     [ "$allow6" = 1 ] && [ -n "${IP6:-}" ] && OUTPUT_HOST6=$(format_proxy_host "$IP6")
     [ -n "$OUTPUT_HOST4" ] || [ -n "$OUTPUT_HOST6" ] || {
@@ -4299,7 +4314,7 @@ ui_snell_detail() {
 }
 
 show_status() {
-    local proto key name port ver major panel=0
+    local proto key name port ver major panel=0 shown=0
     if [ "${1:-}" = panel ] || [ -t 1 ]; then
         panel=1
         ui_measure
@@ -4311,6 +4326,7 @@ show_status() {
     for proto in $ALL_PROTOS; do
         key=$(pkey "$proto"); name=$(pname "$proto")
         if state_installed "$key"; then
+            shown=1
             port=$(state_get "$key" port); ver=$(state_get "$key" version)
             if [ "$proto" = snell ]; then major=$(snell_installed_major 2>/dev/null || echo '?'); fi
             if [ "$panel" = 1 ]; then
@@ -4329,21 +4345,23 @@ show_status() {
                     echo '  ShadowTLS: 未启用'
                 fi
             fi
-        elif [ "$panel" = 1 ]; then
-            ui_panel_row "$name" '' '' ''
-        else
-            printf '%s  未安装\n' "$name"
+        elif [ "${1:-}" != panel ]; then
+            if [ "$panel" = 1 ]; then ui_panel_row "$name" '' '' ''; else printf '%s  未安装\n' "$name"; fi
         fi
     done
     local rule_count
     if rule_count=$(forward_rule_count 2>/dev/null); then
-        printf '  端口转发  %s 条规则\n' "$rule_count"
+        if [ "${1:-}" != panel ] || [ "$rule_count" != 0 ]; then
+            printf '  端口转发  %s 条规则\n' "$rule_count"
+        elif [ "$shown" = 0 ]; then
+            echo '  暂无服务，按 [1] 安装协议或按 [3] 添加转发'
+        fi
     else
         printf '  端口转发  规则数量未知\n'
     fi
     if [ "$panel" = 1 ]; then
         if [ "$UI_WIDE" = 1 ]; then printf '\n'; fi
-        printf '  %b代理可用性需用真实客户端验证%b\n' "$DIM" "$RESET"
+        [ "$shown" = 0 ] || printf '  %b代理可用性需用真实客户端验证%b\n' "$DIM" "$RESET"
         return 0
     fi
     echo '--------------------------------'
@@ -4354,22 +4372,18 @@ show_status() {
 }
 
 show_config() {
-    title "协议配置"
-    echo -e "${CYAN}══════════════════════════════════════════${RESET}"
-    local has_any=false proto key rc=0
+    local style="${1:-full}" proto failed="" count=0
+    if [ "$style" = full ]; then title "协议配置"; fi
     for proto in $ALL_PROTOS; do
-        key=$(pkey "$proto")
-        if ! state_installed "$key"; then continue; fi
-        has_any=true
-        show_config_only "$proto" full || rc=1
+        state_installed "$(pkey "$proto")" || continue
+        count=$((count + 1))
+        if [ "$style" = plain ]; then echo "=== $(pname "$proto") ==="; fi
+        show_config_only "$proto" "$style" || failed+=" $(pname "$proto")"
         echo ""
     done
-    if ! $has_any; then
-        echo -e "  ${YELLOW}暂无已安装的协议${RESET}"
-        echo ""
-    fi
-    echo -e "${CYAN}══════════════════════════════════════════${RESET}"
-    return "$rc"
+    if [ "$count" = 0 ]; then info "暂无已安装的协议"; fi
+    if [ -n "$failed" ]; then err "以下协议未能输出配置：$failed"; return 1; fi
+    return 0
 }
 
 # ============================================================
@@ -4427,6 +4441,18 @@ atomic_install_script() {
     chmod 755 "$tmp" || { rm -f "$tmp"; return 1; }
     [ "$(id -u)" != 0 ] || chown root:root "$tmp" || { rm -f "$tmp"; return 1; }
     mv -f "$tmp" "$target" || { rm -f "$tmp"; return 1; }
+}
+
+# 从有效的本机入口启动时不争用写锁。外部脚本、入口修复和显式更新保留原流程。
+ensure_manager_entry() {
+    local target="$BASE_DIR/install.sh"
+    if [ "${PD_UPDATE:-0}" != 1 ] && [ -L "$INSTALLED_BIN" ] &&
+        [ "$(readlink "$INSTALLED_BIN")" = "$target" ] &&
+        [ ! -L "$BASE_DIR" ] && [ ! -L "$target" ] && [ -f "$target" ] && [ -x "$target" ] &&
+        [ "$_PD_SCRIPT_SOURCE" -ef "$target" ]; then
+        return 0
+    fi
+    run_write_locked self_install
 }
 
 self_install() {
@@ -5429,7 +5455,7 @@ remove_all() {
 # ============================================================
 
 run_export() {
-    detect_os; detect_arch; get_ip
+    detect_os; detect_arch; get_ip config
     mkdir -p "$BASE_DIR"
     local tmp
     tmp=$(mktemp "$BASE_DIR/.export.XXXXXX") || return 1
@@ -5623,10 +5649,22 @@ doctor_run() {
         done
         printf ']}\n'
     else
-        echo "PD-proxy doctor v$VERSION（只读）"
+        local ok=0 warnings=0 failures=0 label
+        echo "PD-proxy doctor v${VERSION}（只读）"
         for ((i=0; i<${#_DOCTOR_IDS[@]}; i++)); do
-            printf '%-5s %-20s %s\n' "${_DOCTOR_STATUS[$i]}" "${_DOCTOR_IDS[$i]}" "${_DOCTOR_MESSAGES[$i]}"
+            case "${_DOCTOR_STATUS[$i]}" in
+                ok) label=正常; ok=$((ok + 1)) ;;
+                warn) label=警告; warnings=$((warnings + 1)) ;;
+                fail) label=异常; failures=$((failures + 1)) ;;
+            esac
+            printf '  [%s] %-20s %s\n' "$label" "${_DOCTOR_IDS[$i]}" "${_DOCTOR_MESSAGES[$i]}"
         done
+        printf '\n  正常 %d 项    警告 %d 项    异常 %d 项\n' "$ok" "$warnings" "$failures"
+        if [ "$failures" -gt 0 ]; then
+            echo '  请先核对异常项对应的服务、配置和规则。诊断未修改系统。'
+        elif [ "$warnings" -gt 0 ]; then
+            echo '  请复核警告项，使用真实客户端验证代理连接。'
+        fi
     fi
     [ "$_DOCTOR_FAILED" = 0 ]
 }
@@ -5705,7 +5743,7 @@ pd_static_self_test() {
         forward_change forward_runtime_load forward_compile forward_check_live menu_forwarding \
         github_release_version release_failure_hint transaction_restore retain_recovery menu_config_output \
         check_updates query_updates display_updates inspect_update menu_update_center manager_latest_version stage_protocol_binary shadowtls_installed_version \
-        menu_remove remove_selected manager_files remove_all print_surge_nodes \
+        menu_remove remove_selected manager_files remove_all print_surge_nodes ensure_manager_entry resolve_public_ips \
         doctor_run doctor_protocol doctor_protocol_extra; do
         if ! declare -F "$fn" >/dev/null 2>&1; then
             err "self-test: 缺少函数 $fn"
@@ -5906,7 +5944,7 @@ menu_install() {
 }
 
 menu_config_output() {
-    get_ip || return 1
+    get_ip config || return 1
     if [ -n "${1:-}" ]; then show_config_only "$1"; else show_config; fi
 }
 
@@ -6371,7 +6409,7 @@ menu_main() {
             1) menu_action menu_install ;;
             2) while menu_manage; do :; done ;;
             3) menu_forwarding || true ;;
-            4) menu_action doctor_run 0 ;;
+            4) doctor_run 0 || :; menu_pause ;;
             5) menu_update_center || true ;;
             6) while menu_remove; do :; done ;;
         esac
@@ -6420,7 +6458,7 @@ cli_dispatch() {
             [ -z "$proto" ] && die "用法: pd --install <snell|hy2|vless>"
             proto=$(resolve_proto "$proto") || die "未知协议: $proto，可选: snell hy2 vless"
             check_root; detect_os; detect_arch; get_mem
-            run_write_locked self_install || warn "pd 更新失败，使用缓存版本"
+            ensure_manager_entry || warn "无法确认 pd 入口，请检查安装路径和权限"
             # CLI 路径：无环境变量时重置为默认值，防止交互菜单污染
             [ -z "${PD_SNELL_MODE:-}" ] && PD_OPT_SNELL_MODE="standard"
             [ -z "${PD_HY2_HOP:-}" ] && PD_OPT_HY2_HOP=0
@@ -6463,7 +6501,7 @@ cli_dispatch() {
         config)
             [ -z "$proto" ] && die "用法: pd --config <snell|hy2|vless>"
             proto=$(resolve_proto "$proto") || die "未知协议: $proto"
-            check_root; detect_os; detect_arch; get_ip
+            check_root; detect_os; detect_arch; get_ip config
             show_config_only "$proto" ;;
     esac
 }
@@ -6482,17 +6520,12 @@ case "${1:-}" in
     --start)       cli_dispatch start    "${2:-}" ; exit $? ;;
     --log|-l)      cli_dispatch log      "${2:-}" ; exit $? ;;
     --config|-c)   cli_dispatch config   "${2:-}" ; exit $? ;;
-    --config-all)
-        check_root; detect_os; detect_arch; get_ip
-        for p in $ALL_PROTOS; do
-            state_installed "$(pkey "$p")" || continue
-            echo "=== $(pname "$p") ==="
-            show_config_only "$p"
-            echo ""
-        done
-        exit 0 ;;
-    --show)
-        check_root; detect_os; detect_arch; get_ip; get_mem; show_config; exit 0 ;;
+    --config-all|--show)
+        check_root; detect_os; detect_arch
+        if [ "$1" = --show ]; then get_mem; show_status; fi
+        get_ip config
+        if [ "$1" = --show ]; then show_config full; else show_config plain; fi
+        exit $? ;;
     --status|-s)
         detect_os; detect_arch; get_mem; show_status; exit 0 ;;
     --doctor)
@@ -6516,6 +6549,6 @@ esac
 
 check_root
 detect_os; detect_arch; get_mem
-run_write_locked self_install || warn "pd 更新失败，使用缓存版本"
+ensure_manager_entry || warn "无法确认 pd 入口，请检查安装路径和权限"
 
 menu_main

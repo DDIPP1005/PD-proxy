@@ -3,7 +3,7 @@
 > 一个 `pd` 命令，部署和管理 Snell、Hysteria2、VLESS Reality 与 IPv4 / IPv6 端口转发。
 
 <p>
-  <kbd>v4.3.0</kbd>
+  <kbd>v4.3.1</kbd>
   <kbd>Debian / Ubuntu</kbd>
   <kbd>amd64 / arm64</kbd>
   <kbd>Surge / Shadowrocket</kbd>
@@ -80,23 +80,22 @@ sudo env PD_SNELL_MAJOR=6 PD_SNELL_V6_MODE=unshaped \
 >
 > 从 v4.2.9 起，脚本不再管理 AnyTLS。更新脚本会保留原服务、配置、证书和防火墙记录。新导出文件仅包含当前支持的协议。如果仍需管理或卸载旧服务，请先使用 [v4.2.8 脚本](https://github.com/DDIPP1005/PD-proxy/blob/6bd13551ff5a4d722e38bbb488db83c53925fd85/install.sh) 处理。
 
-本版改动与升级注意事项见 [v4.3.0 发布说明](RELEASE_NOTES.md)。
+本版改动与升级注意事项见 [v4.3.1 发布说明](RELEASE_NOTES.md)。
 
 ## 交互界面
 
-首页按终端宽度排版。64 列及以上使用服务表格和双列快捷键，窄屏或无法获取宽度时使用单列。Snell 下方单独显示 v6 模式和 ShadowTLS 状态。服务状态只能说明本机运行情况，代理可用性仍需通过真实客户端验证。
+首页仅列出已安装的协议，有转发规则时显示数量。首次使用会提示安装或添加转发。正常打开已安装的 `pd` 不再申请写锁，安装和更新仍会加锁。首页按终端宽度排版。64 列及以上使用服务表格和双列快捷键，窄屏或无法获取宽度时使用单列。Snell 下方单独显示 v6 模式和 ShadowTLS 状态。服务状态只能说明本机运行情况，代理可用性仍需通过真实客户端验证。
 
 宽屏首页示例
 
 ```text
-  PD-proxy    管理脚本 v4.3.0
+  PD-proxy    管理脚本 v4.3.1
 
   服务概览
   协议              状态        端口     服务端版本
   Snell v6          运行中      13816    v6.0.0
     unshaped  /  ShadowTLS 运行中
   Hysteria2         运行中      443      v2.14.1
-  VLESS Reality     未安装      –        –
   端口转发  2 条规则
   代理可用性需用真实客户端验证
 
@@ -152,9 +151,9 @@ sudo env PD_SNELL_MAJOR=6 PD_SNELL_V6_MODE=unshaped \
 |---|---|---|
 | `pd` | 打开交互菜单 | Root |
 | `pd --status` | 查看本地服务状态，与首页一样不查询公网 IP | 普通用户 |
-| `pd --show` | 查看状态和全部配置 | 建议 Root |
-| `pd --config <协议>` | 显示单协议配置 | 建议 Root |
-| `pd --config-all` | 显示全部配置 | 建议 Root |
+| `pd --show` | 查看状态和全部详细配置 | Root |
+| `pd --config <协议>` | 显示单协议配置 | Root |
+| `pd --config-all` | 逐项显示已安装协议的配置行 | Root |
 | `pd --install <协议>` | 安装协议 | Root |
 | `pd --check-update` | 只检查管理脚本与已安装组件版本 | 建议 Root |
 | `pd --upgrade <组件>` | 升级 snell、shadowtls、hy2 或 vless | Root |
@@ -166,7 +165,9 @@ sudo env PD_SNELL_MAJOR=6 PD_SNELL_V6_MODE=unshaped \
 | `pd --export` | 导出配置到 `/opt/pd/export.conf` | Root |
 | `pd --remove-all` | 预检并确认后完全卸载，追加 `--yes` 跳过确认 | Root |
 
-> `pd --upgrade` 更新代理程序；`pd --update` 更新管理脚本，两者用途不同。
+`pd --config-all` 和 `pd --show` 会继续显示其他协议的可用配置，最后列出失败项并返回非零。`pd --export` 需要所有已安装协议都成功才替换旧文件。
+
+`pd --upgrade` 更新选定的代理程序。`pd --update` 只更新管理脚本。
 
 运行 `sudo pd`，选择 **[3] 端口转发** 管理规则。单独刷新域名可用 `sudo pd --forward-refresh`。
 
@@ -243,6 +244,8 @@ sudo env PD_LISTEN_FAMILY=dual pd --install snell
 
 支持值：`auto`、`ipv4`、`ipv6`、`dual`。双栈模式启动后必须分别确认两个地址族，否则回滚。仅看到 IPv6 通配监听（`[::]` / `*`）和全局 `bindv6only=0`，不能证明该服务接受 IPv4；Xray 使用单个 IPv6 通配 TCP 套接字时，脚本还会通过 `ss -e` 核对相同进程和端口的 `v6only` 标志。无法确认时双栈操作会失败并回滚。`auto` 只记录已确认的监听族。配置输出会重新检查当前监听，旧状态中的可用标记不能单独作为输出依据。只确认一个地址族时，输出该族的公网 IP；`PD_PUBLIC_HOST` 可能解析到另一个地址族，因此只有两个监听族均确认时才作为连接地址输出，TLS SNI 独立保留。设置域名后，单栈节点优先使用显式指定的 IP，否则只探测已确认监听的地址族。探测失败时可设置 `PD_PUBLIC_IPV4` 或 `PD_PUBLIC_IPV6` 重试。没有匹配地址时拒绝输出，`--export` 会保留上次成功导出的文件。
 
+查看和导出配置时，脚本先检查服务的实际监听地址族，再按需并行查询公网地址。同一轮操作中每个地址族最多查询一次。每个地址族同时请求三个 HTTPS 来源，两个地址族从首次探测起共用 5 秒查询预算，仅采纳完整且格式有效的响应。若有效结果不一致，拒绝使用该地址族的自动探测结果。
+
 Surge 配置行的主机与端口是独立字段，IPv6 地址不带方括号；Shadowrocket 分享 URI 和二维码中的 IPv6 地址仍保留方括号。例如配置行使用 `2001:db8::42, 443`，URI 使用 `[2001:db8::42]:443`。安装完成后的输出、`--config`、`--config-all` 和导出采用相同格式。
 
 > [!NOTE]
@@ -288,14 +291,20 @@ Surge 配置行的主机与端口是独立字段，IPv6 地址不带方括号；
 v3.7.x / v3.8.x / v3.9.x 已安装节点不需要重装协议。只替换管理脚本即可：
 
 ```bash
+(
+set -e
 bash -n ./install.sh
-sudo cp -a /opt/pd/install.sh "/opt/pd/install.sh.bak.$(date +%Y%m%d-%H%M%S)"
+backup_dir=$(sudo mktemp -d /root/pd-backup.XXXXXXXX)
+sudo cp -a /opt/pd/install.sh "$backup_dir/install.sh"
+echo "备份保存在 $backup_dir"
 sudo install -o root -g root -m 0755 ./install.sh /opt/pd/.install.sh.new
 sudo mv -f /opt/pd/.install.sh.new /opt/pd/install.sh
-
 pd --version
 sudo pd --doctor
+)
 ```
+
+手动备份应保存在管理目录外。以前留在 `/opt/pd/` 的 `install.sh.bak.*` 会触发卸载保护。请先核实来源并妥善迁出，脚本不会自动删除这些文件。
 
 该流程不会重启协议、修改端口、密码、配置或防火墙。旧状态可能出现 `snell.family`、`snell.firewall` 等警告，这不代表代理服务已经故障。
 
@@ -306,7 +315,9 @@ sudo pd --doctor
 sudo pd --doctor --json
 ```
 
-Doctor 会检查：
+文本报告按正常、警告、异常统计检查项。发现异常时命令返回非零，交互菜单会保留报告等待查看。JSON 字段保持不变。
+
+检查范围包括
 
 - 系统、架构和 systemd；
 - 协议状态、目录、二进制和 unit；

@@ -3157,7 +3157,7 @@ test_panel_layouts() {
     grep -Eq '\[1\] 安装协议 +\[2\] 管理协议' <<< "$output"
     grep -Fq '[4] 故障诊断' <<< "$output"
     grep -Fq '[6] 卸载管理' <<< "$output"
-    grep -Fq '端口转发  0 条规则' <<< "$output"
+    if grep -Eq '端口转发  0 条规则|VLESS +未安装' <<< "$output"; then return 1; fi
     grep -Fq '可用内存 1024 MB' <<< "$output"
     grep -Fq '真实客户端验证' <<< "$output"
     if [[ "$output" = *$'\033'* ]]; then return 1; fi
@@ -3169,7 +3169,14 @@ test_panel_layouts() {
     grep -Fxq '    unsafe-raw 未加密' <<< "$output"
     grep -Fxq '    ShadowTLS 异常' <<< "$output"
     grep -Eq 'Hysteria2 +已停止' <<< "$output"
-    grep -Eq 'VLESS +未安装' <<< "$output"
+    if grep -Eq 'VLESS +未安装' <<< "$output"; then return 1; fi
+    state_installed() { return 1; }
+    output=$(menu_main <<< Q)
+    grep -Fq '暂无服务' <<< "$output"
+    forward_rule_count() { echo 2; }
+    output=$(menu_main <<< Q)
+    grep -Fq '端口转发  2 条规则' <<< "$output"
+    if grep -q '暂无服务' <<< "$output"; then return 1; fi
 }
 
 test_panel_width_and_alignment() {
@@ -3526,6 +3533,134 @@ test_simplified_menu_routes() {
     grep -Fxq edit "$UPGRADE_LOG"
 }
 
+test_config_partial_failure() {
+    local output rc style
+    pkey() { echo "$1"; }; pname() { echo "$1"; }
+    state_installed() { return 0; }
+    show_config_only() { [ "$1" != snell ] || return 1; echo "$2-$1"; }
+    for style in plain full; do
+        rc=0
+        output=$(show_config "$style" 2>&1) || rc=$?
+        [ "$rc" = 1 ]
+        grep -Fq "$style-hy2" <<< "$output"
+        grep -Fq "$style-vless" <<< "$output"
+        grep -Fq '未能输出配置： snell' <<< "$output"
+    done
+}
+
+test_parallel_public_ip() {
+    local calls="$TEST_ROOT/parallel-ips" n
+    unset PD_PUBLIC_HOST PD_PUBLIC_IPV4 PD_PUBLIC_IPV6
+    curl_https() {
+        echo probe >> "$calls"
+        for ((n=0; n<60; n++)); do
+            if [ "$(wc -l < "$calls")" -eq 6 ]; then
+                case "$*" in *-4*) echo 203.0.113.12 ;; *) echo 2001:db8::12 ;; esac
+                return 0
+            fi
+            sleep .02
+        done
+        return 1
+    }
+    get_ip
+    [ "$IP" = 203.0.113.12 ] && [ "$IP6" = 2001:db8::12 ]
+}
+
+test_config_ip_scope() {
+    local calls="$TEST_ROOT/selected-ip" family=ipv4
+    unset PD_PUBLIC_HOST PD_PUBLIC_IPV4 PD_PUBLIC_IPV6
+    state_get() { echo 443; }; systemctl() { return 0; }
+    service_port_family_listening() { [ "$4" = "$family" ]; }
+    fetch_public_ip() { echo "$1" >> "$calls"; if [ "$1" = 4 ]; then echo 203.0.113.5; else return 1; fi; }
+    get_ip config
+    [ ! -e "$calls" ]
+    output_hosts snell
+    output_hosts hy2
+    [ "$(cat "$calls")" = 4 ]
+    family=ipv6
+    if output_hosts vless 2>/dev/null; then return 1; fi
+    if output_hosts snell 2>/dev/null; then return 1; fi
+    [ "$(cat "$calls")" = $'4\n6' ]
+    [ -z "$OUTPUT_HOST4$OUTPUT_HOST6" ]
+    PD_PUBLIC_IPV6=2001:db8::5 get_ip config
+    output_hosts snell
+    [ "$OUTPUT_HOST6" = '[2001:db8::5]' ] && [ "$(cat "$calls")" = $'4\n6' ]
+}
+
+test_manager_entry_fast_path() {
+    local BASE_DIR="$TEST_ROOT/fast-entry" INSTALLED_BIN="$TEST_ROOT/fast-pd" _PD_SCRIPT_SOURCE trace="$TEST_ROOT/entry-log"
+    mkdir "$BASE_DIR"
+    : > "$BASE_DIR/install.sh"; chmod 755 "$BASE_DIR/install.sh"
+    ln -s "$BASE_DIR/install.sh" "$INSTALLED_BIN"
+    _PD_SCRIPT_SOURCE="$INSTALLED_BIN"
+    run_write_locked() { echo "$1" >> "$trace"; }
+    ensure_manager_entry
+    [ ! -e "$trace" ]
+    PD_UPDATE=1 ensure_manager_entry
+    _PD_SCRIPT_SOURCE="$TEST_SCRIPT" ensure_manager_entry
+    rm "$INSTALLED_BIN"
+    ensure_manager_entry
+    [ "$(grep -c '^self_install$' "$trace")" = 3 ]
+}
+
+test_diagnostic_summary() {
+    local output rc=0 ALL_PROTOS=snell
+    get_ip() { IP=203.0.113.1; IP6=""; PUBLIC_HOST=""; }
+    doctor_protocol() { doctor_add sample fail 'fixture'; doctor_add other warn 'review'; }
+    output=$(doctor_run 0) || rc=$?
+    [ "$rc" = 1 ]
+    grep -Eq '正常 [0-9]+ 项 +警告 [1-9][0-9]* 项 +异常 [1-9][0-9]* 项' <<< "$output"
+    show_status() { ui_measure; }
+    output=$(menu_main <<< $'4\nQ' 2>&1)
+    grep -Fq '诊断未修改系统' <<< "$output"
+    if grep -Eq '回滚|下一步可运行' <<< "$output"; then return 1; fi
+}
+
+test_cli_config_modes() {
+    local script="$TEST_ROOT/config-cli.sh" output rc action
+    awk '
+        /^# 注册协议表/ {
+            print "check_root() { :; }; detect_os() { :; }; detect_arch() { :; }; get_mem() { :; }"
+            print "show_status() { echo overview; }"
+            print "pname() { echo \"$1\"; }; pkey() { echo \"$1\"; }; state_installed() { return 0; }"
+            print "show_config_only() { [ \"$1\" != snell ] || return 1; echo \"$2-$1\"; }"
+        }
+        { print }
+    ' "$TEST_SCRIPT" > "$script"
+    for action in --config-all --show; do
+        rc=0
+        output=$(PD_TEST_MODE=0 bash "$script" "$action" 2>&1) || rc=$?
+        [ "$rc" = 1 ]
+        if [ "$action" = --show ]; then
+            [[ "$output" = overview* ]]
+            grep -q 'full-vless' <<< "$output"
+        else
+            if grep -q overview <<< "$output"; then return 1; fi
+            grep -q 'plain-vless' <<< "$output"
+        fi
+        grep -Fq '未能输出配置： snell' <<< "$output"
+    done
+}
+
+test_ip_shared_budget() {
+    local calls="$TEST_ROOT/ip-budget"
+    unset PD_PUBLIC_HOST PD_PUBLIC_IPV4 PD_PUBLIC_IPV6
+    fetch_public_ip() { echo "$1 $3" >> "$calls"; return 1; }
+    get_ip config
+    resolve_public_ips 1 0
+    _PD_IP_DEADLINE=$SECONDS
+    resolve_public_ips 0 1 2>/dev/null
+    [ "$(cat "$calls")" = '4 5' ]
+    [ -z "$IP$IP6" ]
+}
+
+run_test "real CLI config modes preserve later results and show status only on --show" test_cli_config_modes
+run_test "separate protocol address probes share one time budget" test_ip_shared_budget
+run_test "configuration display continues after errors and reports partial failures" test_config_partial_failure
+run_test "public address probes run concurrently for both families and all sources" test_parallel_public_ip
+run_test "config queries only confirmed families once per operation" test_config_ip_scope
+run_test "valid installed manager bypasses write lock but updates and repairs do not" test_manager_entry_fast_path
+run_test "diagnostic totals preserve failure and avoid rollback advice" test_diagnostic_summary
 run_test "parallel checks retry failed components and offer only available upgrades" test_parallel_updates_retry_failures
 run_test "refresh discards a previously available update after a failed query" test_update_refresh_discards_old_offer
 run_test "manager upgrade preserves retired system tuning and drops tuning commands" test_retired_tuning_update
